@@ -1,0 +1,75 @@
+{
+  "name": "playtrace",
+  "version": "0.1.0",
+  "description": "PlayTrace — Gameplay capture & fleet telemetry agent",
+  "main": "electron/main.cjs",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "electron:dev": "concurrently \"vite\" \"wait-on http://localhost:5173 && electron .\"",
+    "build:dmg": "npm run build && electron-builder --mac dmg --config.directories.output=release/mac",
+    "build:win": "npm run build && electron-builder --win nsis --x64 --config.directories.output=release/windows",
+    "build:all": "npm run build:dmg && npm run build:win"
+  },
+  "build": {
+    "appId": "com.yuvrajsoni.playtrace",
+    "productName": "PlayTrace",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "electron/**/*",
+      "build/**/*",
+      "package.json"
+    ],
+    "mac": {
+      "category": "public.app-category.utilities",
+      "icon": "build/icon.icns",
+      "identity": null,
+      "hardenedRuntime": false,
+      "target": [
+        "dmg"
+      ]
+    },
+    "dmg": {
+      "title": "PlayTrace",
+      "icon": "build/icon.icns",
+      "artifactName": "PlayTrace-${version}-${arch}.${ext}"
+    },
+    "win": {
+      "icon": "build/icon.png",
+      "target": [
+        "nsis"
+      ]
+    },
+    "nsis": {
+      "artifactName": "PlayTrace-Setup-${version}-${arch}.${ext}"
+    }
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs",
+  "dependencies": {
+    "@supabase/supabase-js": "^2.121.0",
+    "framer-motion": "^12.23.24",
+    "lucide-react": "^1.94.0",
+    "react": "^19.1.1",
+    "react-dom": "^19.1.1"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.14",
+    "@types/react": "^19.1.16",
+    "@types/react-dom": "^19.1.9",
+    "@vitejs/plugin-react": "^5.0.4",
+    "concurrently": "^9.2.1",
+    "electron": "^38.2.2",
+    "electron-builder": "^26.0.12",
+    "tailwindcss": "^4.1.14",
+    "typescript": "^5.9.3",
+    "vite": "^7.1.9",
+    "wait-on": "^9.0.1"
+  }
+}
