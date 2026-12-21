@@ -2,7 +2,6 @@ import { useEffect, useState } from "react";
 import {
   Activity,
   AlertTriangle,
-  Check,
   Cpu,
   FolderOpen,
   Gamepad2,
@@ -12,7 +11,6 @@ import {
   Monitor,
   Play,
   RefreshCw,
-  ShieldCheck,
   SlidersHorizontal,
   Square,
   UploadCloud,
@@ -42,8 +40,6 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
   const [status, setStatus] = useState<RecorderStatus | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const [uiMessage, setUiMessage] = useState<string | null>(null);
-  const [consentChecked, setConsentChecked] = useState(false);
-  const [ageChecked, setAgeChecked] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -89,38 +85,6 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
       unsub?.();
     };
   }, []);
-
-  const handleAcceptConsent = async () => {
-    if (!window.electronAPI?.acceptConsent || !consentChecked || !ageChecked) {
-      return;
-    }
-    setActionBusy(true);
-    setUiMessage(null);
-    try {
-      await window.electronAPI.acceptConsent({
-        isAdultOrParentalVerified: ageChecked,
-      });
-      const next = await window.electronAPI.getRecorderStatus();
-      setStatus(next);
-    } finally {
-      setActionBusy(false);
-    }
-  };
-
-  const handleRevokeConsent = async () => {
-    if (!window.electronAPI?.revokeConsent) return;
-    setActionBusy(true);
-    setUiMessage(null);
-    try {
-      await window.electronAPI.revokeConsent();
-      setConsentChecked(false);
-      setAgeChecked(false);
-      const next = await window.electronAPI.getRecorderStatus();
-      setStatus(next);
-    } finally {
-      setActionBusy(false);
-    }
-  };
 
   const handleProbeEncoder = async () => {
     if (!window.electronAPI?.probeEncoder) return;
@@ -171,7 +135,6 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
 
   const isRecording = status?.state === "recording";
   const isProbing = status?.state === "probing";
-  const consentAccepted = Boolean(status?.consent?.accepted);
 
   const statusBadgeText = isRecording
     ? `Recording ${status?.activeGame?.name || "session"}`
@@ -181,15 +144,15 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
         ? "Finalizing chunk..."
         : status?.state === "error"
           ? "Recorder Error"
-          : consentAccepted
+          : status?.watcherActive
             ? "Armed • Watching Games"
-            : "Idle • Awaiting Player Consent";
+            : "Initializing Watcher...";
 
   const statusDotClass = isRecording
     ? "bg-red-500 animate-pulse"
     : status?.state === "error"
       ? "bg-amber-400"
-      : consentAccepted
+      : status?.watcherActive
         ? "bg-emerald-400"
         : "bg-zinc-500";
 
@@ -232,7 +195,7 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
 
           <button
             type="button"
-            disabled={actionBusy || (!isRecording && !consentAccepted)}
+            disabled={actionBusy}
             onClick={handleTestRecordToggle}
             className={`inline-flex h-9 items-center gap-1.5 rounded-full px-4 text-xs font-semibold transition disabled:opacity-40 cursor-pointer ${
               isRecording
@@ -273,107 +236,6 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
           </div>
         </div>
       ) : null}
-
-      {/* Per-Session Player Consent Card */}
-      <section className="rounded-2xl border border-white/[0.08] bg-[#0d0d11] p-5">
-        <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-start">
-          <div className="flex items-start gap-3">
-            <div
-              className={`mt-0.5 flex size-9 shrink-0 items-center justify-center rounded-xl border ${
-                consentAccepted
-                  ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-400"
-                  : "border-white/10 bg-[#141419] text-[#FF6A00]"
-              }`}
-            >
-              <ShieldCheck className="size-4" />
-            </div>
-            <div className="space-y-1">
-              <h2 className="text-sm font-semibold text-white">
-                Player Session Consent
-              </h2>
-              {consentAccepted ? (
-                <p className="text-xs text-zinc-400">
-                  Active for this session (video only, no audio). Consent ID:{" "}
-                  <span className="font-mono text-zinc-200">
-                    {status?.consent?.consentId?.slice(0, 8)}…
-                  </span>
-                </p>
-              ) : (
-                <p className="text-xs text-zinc-400">
-                  Each player must agree before recording begins. No agreement,
-                  no recording. (DPDP-aligned notice; video only, no audio.)
-                </p>
-              )}
-            </div>
-          </div>
-
-          {consentAccepted ? (
-            <button
-              type="button"
-              disabled={actionBusy}
-              onClick={handleRevokeConsent}
-              className="shrink-0 rounded-full border border-white/15 bg-[#141419] px-3.5 py-1.5 text-xs font-medium text-zinc-200 transition hover:border-red-500/40 hover:text-red-200 cursor-pointer"
-            >
-              End Session / Revoke
-            </button>
-          ) : null}
-        </div>
-
-        {!consentAccepted ? (
-          <div className="mt-4 space-y-2.5 border-t border-white/[0.06] pt-4">
-            <label className="flex cursor-pointer items-start gap-2.5 text-xs text-zinc-300 select-none">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={consentChecked}
-                onClick={() => setConsentChecked((v) => !v)}
-                className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition cursor-pointer ${
-                  consentChecked
-                    ? "border-[#FF6A00] bg-[#FF6A00] text-white"
-                    : "border-white/25 bg-[#161619] text-transparent"
-                }`}
-              >
-                <Check className="size-3" strokeWidth={3} />
-              </button>
-              <span>
-                The current player consents to gameplay window recording for
-                this session (auto-stops on focus loss or via tray/Stop button).
-              </span>
-            </label>
-
-            <label className="flex cursor-pointer items-start gap-2.5 text-xs text-zinc-300 select-none">
-              <button
-                type="button"
-                role="checkbox"
-                aria-checked={ageChecked}
-                onClick={() => setAgeChecked((v) => !v)}
-                className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition cursor-pointer ${
-                  ageChecked
-                    ? "border-[#FF6A00] bg-[#FF6A00] text-white"
-                    : "border-white/25 bg-[#161619] text-transparent"
-                }`}
-              >
-                <Check className="size-3" strokeWidth={3} />
-              </button>
-              <span>
-                Player is 18+ (or has verified parental consent if under 18).
-              </span>
-            </label>
-
-            <div className="pt-1">
-              <button
-                type="button"
-                disabled={actionBusy || !consentChecked || !ageChecked}
-                onClick={handleAcceptConsent}
-                className="inline-flex h-8 items-center gap-1.5 rounded-full bg-white px-4 text-xs font-semibold text-black transition hover:bg-[#FF6A00] hover:text-white disabled:opacity-35 cursor-pointer"
-              >
-                <Check className="size-3.5" />
-                <span>Agree &amp; Arm Recorder</span>
-              </button>
-            </div>
-          </div>
-        ) : null}
-      </section>
 
       {/* Live Recorder & System Telemetry */}
       <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2 lg:grid-cols-4">

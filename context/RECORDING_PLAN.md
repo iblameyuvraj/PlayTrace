@@ -20,7 +20,7 @@ PlayTrace records whitelisted games on cyber-cafe PCs into chunks and uploads th
 | Audio | None in the first release |
 | File safety | Fragmented MP4, about 2 s lost if FFmpeg is killed |
 | Disk | Never delete a clip that has not uploaded |
-| Consent | Each player agrees before recording starts |
+| Consent | Handled offline on paper; app arms watcher and records automatically on launch |
 
 ---
 
@@ -28,8 +28,7 @@ PlayTrace records whitelisted games on cyber-cafe PCs into chunks and uploads th
 
 ```mermaid
 flowchart LR
-    C["Player consent"] --> W["Watcher: game focused"]
-    W --> R["FFmpeg: window capture, GPU encode"]
+    W["Watcher: armed on launch"] -->|"game focused"| R["FFmpeg: window capture, GPU encode"]
     R --> B["buffer/recording"]
     B -->|"chunk closed"| P["buffer/pending_upload + JSON"]
     P -->|"no game focused"| U["Resumable upload"]
@@ -101,7 +100,7 @@ ffmpeg -hide_banner -loglevel warning
 - A name printed on `-segment_list` means that chunk is closed. Move it to `pending_upload/`, then write its JSON. The uploader only takes clips that have JSON.
 - On startup, check leftover files with `ffprobe` and recover the playable ones.
 - Ensure `<app-slug>` uses hyphens `-` (not `_`) so the existing fallback filename parser in `electron/main.cjs` parses `<date>_<app-slug>_<HHMMSS>_chunk_%03d.mp4` cleanly.
-- JSON fields: `gameName`, `gameId`, `sessionId`, `consentId`, `startedAt`, `durationSec`, `encoderUsed`, `fps`, `resolution`, `bitrateKbps`, `avgCpuPct`, `sha256`.
+- JSON fields: `gameName`, `gameId`, `sessionId`, `startedAt`, `durationSec`, `encoderUsed`, `fps`, `resolution`, `bitrateKbps`, `avgCpuPct`, `sha256`.
 - At `maxBufferGb`, delete uploaded clips, oldest first. If still full, **stop recording and alert staff**.
 - Also stop if free disk drops below 10 GB.
 
@@ -127,9 +126,9 @@ If the PCs share a line that cannot sustain this, lower the quality or record le
 
 ## 7. Consent, Privacy and Anti-Cheat
 
-- Show a notice and get agreement for **each player session**, not once per PC. No agreement, no recording.
-- Show a tray indicator while recording, give a stop button, and put a sign at the desk.
-- Under-18 players: record only with verified parental consent, otherwise do not record.
+- Player consent is collected offline on paper at the cyber-cafe desk before play; no in-app player consent gate blocks recording.
+- Show a tray / edge indicator while recording, give a stop button, and put a sign at the desk.
+- Under-18 players: record only with offline verified parental consent.
 - Publish how long clips are kept and how a player can ask for deletion.
 - Review against India's DPDP Act before cafe rollout.
 - Nothing is injected into games. That lowers anti-cheat risk but does not remove it, so test every title on a spare account.

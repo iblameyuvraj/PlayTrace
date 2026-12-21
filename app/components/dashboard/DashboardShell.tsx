@@ -68,8 +68,7 @@ export function DashboardShell({
   const isStopping = status?.state === "stopping";
   const isProbing = status?.state === "probing";
   const isError = status?.state === "error";
-  const consentAccepted = Boolean(status?.consent?.accepted);
-  const waitingConsentForGame = Boolean(status?.detectedGame && !consentAccepted && !isRecording);
+  const isWatcherActive = Boolean(status?.watcherActive);
 
   const targetFps = status?.settings?.fps ?? 60;
   const targetRes = status?.settings?.resolution ?? "1080p";
@@ -79,9 +78,9 @@ export function DashboardShell({
 
   const statusDotClass = isRecording
     ? "bg-red-500 animate-pulse"
-    : waitingConsentForGame || isError
+    : isError
       ? "bg-amber-400"
-      : consentAccepted
+      : isWatcherActive
         ? "bg-emerald-400"
         : "bg-zinc-500";
 
@@ -93,11 +92,9 @@ export function DashboardShell({
         ? "Probing..."
         : isError
           ? "Error"
-          : waitingConsentForGame
-            ? "Consent needed"
-            : consentAccepted
-              ? "Armed"
-              : "Idle";
+          : isWatcherActive
+            ? "Armed"
+            : "Idle";
 
   const handleQuickStop = () => {
     window.electronAPI?.stopRecording?.().catch(() => {});
@@ -222,7 +219,7 @@ export function DashboardShell({
                 className={`rounded-2xl border p-3.5 transition ${
                   isRecording
                     ? "border-red-500/35 bg-red-500/[0.06]"
-                    : waitingConsentForGame
+                    : isError
                       ? "border-amber-500/30 bg-amber-500/[0.05]"
                       : "border-white/[0.08] bg-[#111116]"
                 }`}
@@ -253,9 +250,9 @@ export function DashboardShell({
                   <p className="mt-1.5 truncate text-xs font-medium text-white">
                     {status.activeGame.name}
                   </p>
-                ) : waitingConsentForGame && status?.detectedGame ? (
-                  <p className="mt-1.5 truncate text-[11px] text-amber-200">
-                    {status.detectedGame.name} open — accept consent
+                ) : status?.detectedGame ? (
+                  <p className="mt-1.5 truncate text-[11px] text-emerald-300">
+                    {status.detectedGame.name} detected — starting...
                   </p>
                 ) : (
                   <p className="mt-1.5 truncate font-mono text-[10.5px] text-zinc-500">

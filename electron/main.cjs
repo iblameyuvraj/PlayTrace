@@ -49,18 +49,11 @@ let lastActiveWindow = null;
 let detectedGame = null;
 
 const OVERLAY_COLLAPSED = { width: 28, height: 108 };
-const OVERLAY_EXPANDED = { width: 300, height: 344 };
+const OVERLAY_EXPANDED = { width: 274, height: 176 };
 let overlayEnabled = true;
 let overlayExpanded = false;
 let overlayCenterYRatio = 0.5;
 let overlayDragStartY = 0;
-
-let consentState = {
-  accepted: false,
-  consentId: null,
-  acceptedAt: null,
-  isAdultOrParentalVerified: false,
-};
 
 if (!isDev) {
   const gotTheLock = app.requestSingleInstanceLock();
@@ -170,7 +163,6 @@ function listLocalRecordings() {
         let avgCpuPct = null;
         let sha256 = null;
         let sessionId = null;
-        let consentId = null;
 
         const metaPath = fullPath.replace(/\.(mp4|mkv|webm)$/i, ".json");
         if (fs.existsSync(metaPath)) {
@@ -190,7 +182,6 @@ function listLocalRecordings() {
             if (typeof meta?.avgCpuPct === "number") avgCpuPct = meta.avgCpuPct;
             if (meta?.sha256) sha256 = String(meta.sha256);
             if (meta?.sessionId) sessionId = String(meta.sessionId);
-            if (meta?.consentId) consentId = String(meta.consentId);
           } catch {
             // ignore malformed sidecar
           }
@@ -224,7 +215,6 @@ function listLocalRecordings() {
           avgCpuPct,
           sha256,
           sessionId,
-          consentId,
           sizeBytes: stat.size,
           createdAt: stat.birthtime.toISOString(),
         });
@@ -272,7 +262,6 @@ function buildCombinedStatus() {
 
   return {
     ...rec,
-    consent: consentState,
     watcherActive: Boolean(watcher?.timer),
     isGameFocused,
     activeWindowExe: lastActiveWindow?.exeName || null,
@@ -281,6 +270,33 @@ function buildCombinedStatus() {
       : null,
     upload: uploadSummary,
   };
+}
+
+function getSelectedAppsCachePath() {
+  return path.join(app.getPath("userData"), "selected_apps_cache.json");
+}
+
+function loadCachedSelectedApps() {
+  try {
+    const p = getSelectedAppsCachePath();
+    if (!fs.existsSync(p)) return [];
+    const parsed = JSON.parse(fs.readFileSync(p, "utf8"));
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveCachedSelectedApps(apps) {
+  try {
+    fs.writeFileSync(
+      getSelectedAppsCachePath(),
+      JSON.stringify(Array.isArray(apps) ? apps : [], null, 2),
+      "utf8",
+    );
+  } catch {
+    // ignore
+  }
 }
 
 function getOverlayPrefsPath() {
@@ -410,9 +426,7 @@ function updateTrayMenu(status) {
   const recording = status.state === "recording";
   const label = recording
     ? `PlayTrace — Recording ${status.activeGame?.name || "session"}`
-    : status.consent?.accepted
-      ? "PlayTrace — Armed (watching games)"
-      : "PlayTrace — Ready (awaiting consent)";
+    : "PlayTrace — Armed (watching games)";
   tray.setToolTip(label);
 
   const menu = Menu.buildFromTemplate([
@@ -507,14 +521,10 @@ function initCaptureSubsystem() {
       broadcastStatus();
     },
     onGameReady: ({ app: matchedApp, hwnd }) => {
-      if (!consentState.accepted || !consentState.consentId) {
-        return;
-      }
       if (recorder.proc) return;
       recorder.startRecording({
         app: matchedApp,
         hwnd,
-        consentId: consentState.consentId,
         isManualTest: false,
       });
     },
@@ -525,7 +535,16 @@ function initCaptureSubsystem() {
     },
   });
 
+  // Load cached whitelisted apps immediately so the watcher is active right from launch
+  const cachedApps = loadCachedSelectedApps();
+  if (cachedApps.length > 0) {
+    watcher.setSelectedApps(cachedApps);
+  }
+
   watcher.start();
+
+  // Warm hardware encoder probe in the background on startup
+  recorder.probeEncoders().catch(() => {});
 
   // Recover any playable leftover chunks from previous crash/shutdown
   recorder.recoverLeftoverChunks().then((count) => {
@@ -547,6 +566,7 @@ ipcMain.handle("apps:discover", async () => await discoverInstalledApps());
 ipcMain.handle("apps:pickCustom", async () => await pickCustomApp(mainWindow));
 ipcMain.handle("apps:resolveIcons", async (_e, targets) => await resolveAppIcons(targets));
 ipcMain.handle("apps:syncSelected", async (_e, apps) => {
+  saveCachedSelectedApps(apps);
   watcher?.setSelectedApps(apps);
   return { ok: true, count: Array.isArray(apps) ? apps.length : 0 };
 });
@@ -576,30 +596,6 @@ ipcMain.handle("settings:update", async (_e, patch) => {
   if (!recorder) return null;
   return recorder.updateSettings(patch || {});
 });
-ipcMain.handle("consent:get", async () => consentState);
-ipcMain.handle("consent:accept", async (_e, options) => {
-  consentState = {
-    accepted: true,
-    consentId: crypto.randomUUID(),
-    acceptedAt: new Date().toISOString(),
-    isAdultOrParentalVerified: Boolean(options?.isAdultOrParentalVerified),
-  };
-  broadcastStatus();
-  return consentState;
-});
-ipcMain.handle("consent:revoke", async () => {
-  consentState = {
-    accepted: false,
-    consentId: null,
-    acceptedAt: null,
-    isAdultOrParentalVerified: false,
-  };
-  if (recorder?.proc) {
-    await recorder.stopRecording();
-  }
-  broadcastStatus();
-  return consentState;
-});
 ipcMain.handle("recorder:getStatus", async () => buildCombinedStatus());
 ipcMain.handle("recorder:probe", async (_e, force = true) => {
   if (!recorder) return { ok: false, error: "Recorder not initialized." };
@@ -607,17 +603,10 @@ ipcMain.handle("recorder:probe", async (_e, force = true) => {
 });
 ipcMain.handle("recorder:startTest", async () => {
   if (!recorder) return { ok: false, error: "Recorder not initialized." };
-  if (!consentState.accepted || !consentState.consentId) {
-    return {
-      ok: false,
-      error: "Please accept the player consent notice before recording.",
-    };
-  }
   return await recorder.startRecording({
     app: { id: "manual:desktop-test", name: "Desktop Test" },
     hwnd: null,
     monitorIdx: 0,
-    consentId: consentState.consentId,
     isManualTest: true,
   });
 });

@@ -36,13 +36,6 @@ export interface CaptureSettings {
   allowSoftwareFallback: boolean;
 }
 
-export interface ConsentState {
-  accepted: boolean;
-  consentId: string | null;
-  acceptedAt: string | null;
-  isAdultOrParentalVerified: boolean;
-}
-
 export interface RecorderStatus {
   state: "idle" | "probing" | "recording" | "stopping" | "error";
   ffmpegOk: boolean;
@@ -54,7 +47,6 @@ export interface RecorderStatus {
     name: string;
     id: string;
     sessionId: string;
-    consentId: string;
     startedAt: string;
     isManualTest: boolean;
   } | null;
@@ -70,7 +62,6 @@ export interface RecorderStatus {
   settings: Partial<CaptureSettings>;
   lastError: string | null;
   alert: string | null;
-  consent: ConsentState;
   watcherActive: boolean;
   isGameFocused: boolean;
   activeWindowExe: string | null;
@@ -102,7 +93,6 @@ export interface LocalRecordingItem {
   avgCpuPct?: number | null;
   sha256?: string | null;
   sessionId?: string | null;
-  consentId?: string | null;
   sizeBytes: number;
   createdAt: string;
 }
@@ -141,11 +131,6 @@ declare global {
       updateSettings: (
         patch: Partial<CaptureSettings>,
       ) => Promise<CaptureSettings | null>;
-      getConsent: () => Promise<ConsentState>;
-      acceptConsent: (options: {
-        isAdultOrParentalVerified: boolean;
-      }) => Promise<ConsentState>;
-      revokeConsent: () => Promise<ConsentState>;
       getRecorderStatus: () => Promise<RecorderStatus>;
       probeEncoder: (force?: boolean) => Promise<{
         ok: boolean;

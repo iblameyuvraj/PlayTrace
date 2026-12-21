@@ -595,7 +595,6 @@ class PlayTraceRecorder {
         gameName: meta.gameName,
         gameId: "",
         sessionId: "recovered",
-        consentId: "recovered",
         startedAt: new Date().toISOString(),
         encoderUsed: this.probeResult?.encoder || "unknown",
         fps: this.settings.fps,
@@ -645,7 +644,6 @@ class PlayTraceRecorder {
       gameName: sessionMeta.gameName,
       gameId: sessionMeta.gameId || "",
       sessionId: sessionMeta.sessionId,
-      consentId: sessionMeta.consentId,
       startedAt: sessionMeta.startedAt,
       durationSec,
       encoderUsed: sessionMeta.encoderUsed,
@@ -725,18 +723,11 @@ class PlayTraceRecorder {
     app,
     hwnd = null,
     monitorIdx = 0,
-    consentId,
     isManualTest = false,
     captureMode = "gfxcapture",
   }) {
     if (this.proc) {
       return { ok: false, error: "Recording is already running." };
-    }
-
-    if (!consentId) {
-      this.alert = "Player consent required before recording can start.";
-      this.emitStatus();
-      return { ok: false, error: this.alert };
     }
 
     const capCheck = this.enforceBufferCap();
@@ -839,7 +830,6 @@ class PlayTraceRecorder {
 
     const session = {
       sessionId,
-      consentId,
       gameName,
       gameId,
       app,
@@ -1111,7 +1101,6 @@ class PlayTraceRecorder {
           app: session.app,
           hwnd: session.hwnd,
           monitorIdx: session.monitorIdx,
-          consentId: session.consentId,
           captureMode: session.captureMode,
         });
       });
@@ -1189,7 +1178,6 @@ class PlayTraceRecorder {
             name: this.activeSession.gameName,
             id: this.activeSession.gameId,
             sessionId: this.activeSession.sessionId,
-            consentId: this.activeSession.consentId,
             startedAt: this.activeSession.startedAt,
             isManualTest: Boolean(this.activeSession.isManualTest),
           }
