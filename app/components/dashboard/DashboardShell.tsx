@@ -3,6 +3,7 @@ import {
   Film,
   Home,
   Info,
+  LockKeyhole,
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
@@ -16,6 +17,7 @@ interface DashboardShellProps {
   activeTab: DashboardTab;
   onTabChange: (tab: DashboardTab) => void;
   cafeName: string;
+  onLockApp: () => void;
   children: ReactNode;
 }
 
@@ -41,6 +43,7 @@ export function DashboardShell({
   activeTab,
   onTabChange,
   cafeName,
+  onLockApp,
   children,
 }: DashboardShellProps) {
   const [collapsed, setCollapsed] = useState(false);
@@ -124,9 +127,23 @@ export function DashboardShell({
           ) : null}
         </div>
 
-        <span className="font-mono text-[10.5px] text-zinc-500">
-          {cafeName}
-        </span>
+        <div
+          className="flex items-center gap-2.5"
+          style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
+        >
+          <span className="font-mono text-[10.5px] text-zinc-500">
+            {cafeName}
+          </span>
+          <button
+            type="button"
+            onClick={onLockApp}
+            title="Lock PlayTrace"
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-white/10 bg-[#141419] px-2.5 font-mono text-[10px] font-medium text-zinc-300 transition hover:border-[#FF6A00]/60 hover:text-white cursor-pointer"
+          >
+            <LockKeyhole className="size-3 text-[#FF6A00]" />
+            <span>Lock</span>
+          </button>
+        </div>
       </header>
 
       <div className="flex flex-1 min-h-0">

@@ -6,7 +6,7 @@ import {
   type CSSProperties,
   type FormEvent,
 } from "react";
-import { ArrowLeft, Check, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Check, Eye, EyeOff, ShieldCheck } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowFillButton } from "@/components/ui/ArrowFillButton";
 import {
@@ -23,6 +23,7 @@ import {
 } from "@/lib/location";
 import { collectSystemInfo, type SystemInfoPayload } from "@/lib/systemInfo";
 import {
+  isValidPin,
   upsertProfile,
   type ProfileRecord,
 } from "@/components/supabase/profiles";
@@ -81,6 +82,10 @@ export function ProfileOnboarding({
       .replace(/\D/g, "")
       .slice(-10),
   );
+  const [pin, setPin] = useState(
+    (existingProfile?.pin ?? "").replace(/\D/g, "").slice(0, 6),
+  );
+  const [showPin, setShowPin] = useState(false);
 
   // Step 2: Location Details (visible) + silent coordinates (hidden)
   const [address, setAddress] = useState(
@@ -184,6 +189,11 @@ export function ProfileOnboarding({
       return;
     }
 
+    if (!isValidPin(pin)) {
+      setError("Please set a 4 to 6 digit security PIN to protect app access.");
+      return;
+    }
+
     setStep(2);
   };
 
@@ -258,6 +268,7 @@ export function ProfileOnboarding({
       email: userEmail,
       cyber_cafe_name: cyberCafeName.trim(),
       mobile_number: mobileNumber.trim(),
+      pin: pin.trim(),
       location: locationPayload,
       system_info: latestSystem,
       tos_accepted: true,
@@ -480,7 +491,7 @@ export function ProfileOnboarding({
                     User details.
                   </h1>
                   <p className="mt-1.5 text-[13.5px] text-zinc-400">
-                    Enter your cyber cafe name and contact number.
+                    Enter your cyber cafe name, contact number, and app lock PIN.
                   </p>
                 </div>
 
@@ -527,6 +538,42 @@ export function ProfileOnboarding({
                       className="ml-3 shrink-0 select-none text-[12px] font-medium text-zinc-300"
                     >
                       Mobile
+                    </label>
+                  </div>
+
+                  {/* Security PIN */}
+                  <div className="flex h-11 items-center rounded-lg border border-white/[0.08] bg-[#161619] px-3.5 transition focus-within:border-white/25">
+                    <input
+                      id="security-pin"
+                      type={showPin ? "text" : "password"}
+                      inputMode="numeric"
+                      maxLength={6}
+                      pattern="[0-9]{4,6}"
+                      required
+                      value={pin}
+                      onChange={(e) =>
+                        setPin(e.target.value.replace(/\D/g, "").slice(0, 6))
+                      }
+                      placeholder="4–6 digit PIN"
+                      className="min-w-0 flex-1 bg-transparent font-mono text-[13.5px] tracking-[0.2em] text-white placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowPin((v) => !v)}
+                      aria-label={showPin ? "Hide PIN" : "Show PIN"}
+                      className="ml-2 text-zinc-400 transition hover:text-white cursor-pointer"
+                    >
+                      {showPin ? (
+                        <EyeOff className="size-3.5" />
+                      ) : (
+                        <Eye className="size-3.5" />
+                      )}
+                    </button>
+                    <label
+                      htmlFor="security-pin"
+                      className="ml-3 shrink-0 select-none text-[12px] font-medium text-zinc-300"
+                    >
+                      App PIN
                     </label>
                   </div>
                 </div>

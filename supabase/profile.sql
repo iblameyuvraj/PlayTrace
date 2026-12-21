@@ -6,6 +6,7 @@ create table if not exists public.profiles (
   email text,
   cyber_cafe_name text not null,
   mobile_number text not null,
+  pin text,
   location jsonb not null default '{}'::jsonb,
   system_info jsonb not null default '{}'::jsonb,
   selected_apps jsonb not null default '[]'::jsonb,
@@ -55,3 +56,6 @@ create policy "Users can update own profile"
 -- Safe migration if table was created earlier
 alter table public.profiles
   add column if not exists selected_apps jsonb not null default '[]'::jsonb;
+
+alter table public.profiles
+  add column if not exists pin text;

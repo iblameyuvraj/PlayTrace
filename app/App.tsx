@@ -3,6 +3,7 @@ import type { Session } from "@supabase/supabase-js";
 import { Loader2 } from "lucide-react";
 import LoginPage from "@/auth/login/page";
 import { AppSelector } from "@/components/apps/AppSelector";
+import { PinLockScreen } from "@/components/auth/PinLockScreen";
 import { AboutPage } from "@/components/dashboard/AboutPage";
 import {
   DashboardShell,
@@ -22,6 +23,7 @@ export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<ProfileRecord | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
+  const [pinUnlocked, setPinUnlocked] = useState(false);
   const [editingApps, setEditingApps] = useState(false);
   const [activeTab, setActiveTab] = useState<DashboardTab>("home");
   const loadedUserIdRef = useRef<string | null>(null);
@@ -85,6 +87,7 @@ export function App() {
         loadedUserIdRef.current = null;
         setSession(null);
         setProfile(null);
+        setPinUnlocked(false);
         setEditingApps(false);
         return;
       }
@@ -134,6 +137,19 @@ export function App() {
           existingProfile={profile}
           onCompleted={(saved) => {
             setProfile(saved);
+            setPinUnlocked(true);
+          }}
+        />
+      );
+    }
+
+    if (!pinUnlocked) {
+      return (
+        <PinLockScreen
+          profile={profile}
+          onUnlocked={(updated) => {
+            if (updated) setProfile(updated);
+            setPinUnlocked(true);
           }}
         />
       );
@@ -176,6 +192,7 @@ export function App() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         cafeName={profile.cyber_cafe_name}
+        onLockApp={() => setPinUnlocked(false)}
       >
         {activeTab === "home" ? (
           <HomePage
@@ -185,7 +202,12 @@ export function App() {
         ) : activeTab === "recordings" ? (
           <RecordingsPage profile={profile} />
         ) : activeTab === "settings" ? (
-          <SettingsPage onManageGames={() => setEditingApps(true)} />
+          <SettingsPage
+            profile={profile}
+            onProfileUpdated={setProfile}
+            onLockApp={() => setPinUnlocked(false)}
+            onManageGames={() => setEditingApps(true)}
+          />
         ) : (
           <AboutPage profile={profile} />
         )}
