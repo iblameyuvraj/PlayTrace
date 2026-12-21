@@ -1,5 +1,6 @@
 const { execFile, spawn } = require("child_process");
 const crypto = require("crypto");
+const { systemPreferences } = require("electron");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -71,6 +72,130 @@ function createWin32ProcessCpuReader() {
 }
 
 const win32ReadProcessCpuMs = createWin32ProcessCpuReader();
+
+async function readMacProcessCpuPct(pid, cores) {
+  if (!pid || process.platform !== "darwin") return 0;
+  try {
+    const { stdout } = await execFileAsync(
+      "ps",
+      ["-o", "%cpu=", "-p", String(pid)],
+      { timeout: 1000 },
+    );
+    const raw = parseFloat(String(stdout || "").trim());
+    if (!Number.isFinite(raw) || raw < 0) return 0;
+    return Math.min(100, raw / Math.max(1, cores));
+  } catch {
+    return 0;
+  }
+}
+
+async function detectMacScreenDeviceIndex(ffmpegPath, monitorIdx = 0) {
+  const parseStderr = (text) => {
+    const screens = [];
+    const lines = String(text || "").split(/\r?\n/);
+    let inVideo = false;
+    for (const line of lines) {
+      if (line.includes("AVFoundation video devices:")) {
+        inVideo = true;
+        continue;
+      }
+      if (line.includes("AVFoundation audio devices:")) {
+        inVideo = false;
+        continue;
+      }
+      if (!inVideo) continue;
+      const m = line.match(/\[(\d+)\]\s+Capture screen\s+(\d+)/i);
+      if (m) {
+        screens.push({ avIndex: Number(m[1]), screenNum: Number(m[2]) });
+      }
+    }
+    const exact = screens.find((s) => s.screenNum === monitorIdx);
+    if (exact) return exact.avIndex;
+    if (screens.length > 0) return screens[0].avIndex;
+    return null;
+  };
+
+  try {
+    await execFileAsync(
+      ffmpegPath,
+      ["-hide_banner", "-f", "avfoundation", "-list_devices", "true", "-i", ""],
+      { timeout: 3000 },
+    );
+  } catch (err) {
+    const found = parseStderr(err?.stderr || err?.stdout || "");
+    if (found != null) return found;
+  }
+  return 1;
+}
+
+function buildMacCaptureArgs({
+  encoder,
+  screenIdx,
+  width,
+  height,
+  fps,
+  bitrateKbps,
+}) {
+  const keyint = fps * 2;
+  const maxrateKbps = bitrateKbps;
+  const bufsizeKbps = bitrateKbps * 2;
+  const pixFmt = encoder === "libx264" ? "yuv420p" : "nv12";
+
+  const inputArgs = [
+    "-f",
+    "avfoundation",
+    "-pixel_format",
+    "nv12",
+    "-capture_cursor",
+    "1",
+    "-framerate",
+    String(fps),
+    "-i",
+    `${screenIdx}:none`,
+  ];
+
+  const vfArgs = [
+    "-vf",
+    `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,format=${pixFmt},fps=${fps}`,
+  ];
+
+  let encoderArgs;
+  if (encoder === "h264_videotoolbox") {
+    encoderArgs = [
+      "-c:v",
+      "h264_videotoolbox",
+      "-b:v",
+      `${bitrateKbps}k`,
+      "-maxrate",
+      `${maxrateKbps}k`,
+      "-bufsize",
+      `${bufsizeKbps}k`,
+      "-g",
+      String(keyint),
+    ];
+  } else if (encoder === "libx264") {
+    encoderArgs = [
+      "-c:v",
+      "libx264",
+      "-preset",
+      "ultrafast",
+      "-threads",
+      "2",
+      "-b:v",
+      `${bitrateKbps}k`,
+      "-maxrate",
+      `${maxrateKbps}k`,
+      "-bufsize",
+      `${bufsizeKbps}k`,
+      "-g",
+      String(keyint),
+    ];
+  } else {
+    throw new Error(`Unsupported macOS encoder: ${encoder}`);
+  }
+
+  return { inputArgs, vfArgs, encoderArgs };
+}
 
 const DEFAULT_SETTINGS = {
   resolution: "1080p",
@@ -227,6 +352,8 @@ class PlayTraceRecorder {
     this.state = "idle"; // idle | probing | recording | stopping | error
     this.activeSession = null;
     this.proc = null;
+    this.isStarting = false;
+    this.abortStartRequested = false;
     this.exitPromise = null;
     this.segmentBuffer = "";
     this.stderrBuffer = "";
@@ -303,6 +430,9 @@ class PlayTraceRecorder {
   }
 
   async getDriverFingerprint() {
+    if (process.platform === "darwin") {
+      return `darwin-${process.arch}-${os.release()}`;
+    }
     if (process.platform !== "win32") return process.platform;
     try {
       const { stdout } = await execFileAsync(
@@ -322,11 +452,11 @@ class PlayTraceRecorder {
   }
 
   async probeEncoders({ force = false } = {}) {
-    if (process.platform !== "win32") {
+    if (process.platform !== "win32" && process.platform !== "darwin") {
       return {
         ok: false,
         encoder: null,
-        error: "Windows gfxcapture probing is only available on Windows.",
+        error: `Unsupported capture platform: ${process.platform}`,
       };
     }
 
@@ -335,6 +465,22 @@ class PlayTraceRecorder {
       this.lastError = ff.error;
       this.emitStatus();
       return { ok: false, encoder: null, error: ff.error };
+    }
+
+    if (process.platform === "darwin") {
+      try {
+        const perm = systemPreferences?.getMediaAccessStatus?.("screen");
+        if (perm === "denied" || perm === "restricted") {
+          const msg =
+            "macOS Screen Recording permission is denied. Enable PlayTrace/Electron in System Settings -> Privacy & Security -> Screen Recording.";
+          this.lastError = msg;
+          this.alert = msg;
+          this.emitStatus();
+          return { ok: false, encoder: null, error: msg };
+        }
+      } catch {
+        // ignore if unsupported in current environment
+      }
     }
 
     const gpuFingerprint = await this.getDriverFingerprint();
@@ -352,20 +498,28 @@ class PlayTraceRecorder {
     this.state = this.proc ? this.state : "probing";
     this.emitStatus();
 
-    const candidates = ["h264_nvenc", "h264_amf", "h264_qsv"];
+    const isMac = process.platform === "darwin";
+    const candidates = isMac
+      ? ["h264_videotoolbox"]
+      : ["h264_nvenc", "h264_amf", "h264_qsv"];
     if (this.settings.allowSoftwareFallback) {
       candidates.push("libx264");
     }
 
+    const macScreenIdx = isMac
+      ? await detectMacScreenDeviceIndex(ff.ffmpegPath, 0)
+      : null;
+
     const attempts = [];
     for (const encoder of candidates) {
-      const ok = await this.runEncoderProbe(ff.ffmpegPath, encoder);
+      const ok = await this.runEncoderProbe(ff.ffmpegPath, encoder, macScreenIdx);
       attempts.push({ encoder, ok });
       if (ok) {
         const result = {
           ok: true,
           encoder,
-          captureMode: "gfxcapture",
+          captureMode: isMac ? "avfoundation" : "gfxcapture",
+          macScreenIdx,
           ffmpegVersion: ff.version,
           ffmpegSha256: ff.ffmpegSha256,
           gpuFingerprint,
@@ -374,15 +528,18 @@ class PlayTraceRecorder {
         };
         this.saveEncoderCache(result);
         this.lastError = null;
+        this.alert = null;
         if (this.state === "probing") this.state = "idle";
         this.emitStatus();
         return result;
       }
     }
 
-    const error = this.settings.allowSoftwareFallback
-      ? "No working encoder found (tried NVENC, AMF, QSV, libx264)."
-      : "No hardware GPU encoder passed probe (NVENC/AMF/QSV). Enable software fallback in Settings if needed.";
+    const error = isMac
+      ? "macOS encoder probe failed. Grant Screen Recording access in System Settings -> Privacy & Security -> Screen Recording."
+      : this.settings.allowSoftwareFallback
+        ? "No working encoder found (tried NVENC, AMF, QSV, libx264)."
+        : "No hardware GPU encoder passed probe (NVENC/AMF/QSV). Enable software fallback in Settings if needed.";
     this.lastError = error;
     if (this.state === "probing") this.state = "idle";
     this.emitStatus();
@@ -395,34 +552,60 @@ class PlayTraceRecorder {
     };
   }
 
-  runEncoderProbe(ffmpegPath, encoder) {
+  runEncoderProbe(ffmpegPath, encoder, macScreenIdx = null) {
     return new Promise((resolve) => {
-      const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
-        encoder,
-        captureMode: "gfxcapture",
-        hwnd: null,
-        monitorIdx: 0,
-        width: 1280,
-        height: 720,
-        fps: 30,
-        bitrateKbps: 3000,
-      });
+      let args;
+      if (process.platform === "darwin") {
+        const screenIdx = macScreenIdx != null ? macScreenIdx : 1;
+        const { inputArgs, vfArgs, encoderArgs } = buildMacCaptureArgs({
+          encoder,
+          screenIdx,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          bitrateKbps: 3000,
+        });
+        args = [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          ...inputArgs,
+          "-t",
+          "1.5",
+          ...vfArgs,
+          ...encoderArgs,
+          "-f",
+          "null",
+          "-",
+        ];
+      } else {
+        const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
+          encoder,
+          captureMode: "gfxcapture",
+          hwnd: null,
+          monitorIdx: 0,
+          width: 1280,
+          height: 720,
+          fps: 30,
+          bitrateKbps: 3000,
+        });
 
-      const args = [
-        "-hide_banner",
-        "-loglevel",
-        "error",
-        "-t",
-        "2",
-        "-filter_complex",
-        filterChain,
-        "-map",
-        "[v]",
-        ...encoderArgs,
-        "-f",
-        "null",
-        "-",
-      ];
+        args = [
+          "-hide_banner",
+          "-loglevel",
+          "error",
+          "-t",
+          "2",
+          "-filter_complex",
+          filterChain,
+          "-map",
+          "[v]",
+          ...encoderArgs,
+          "-f",
+          "null",
+          "-",
+        ];
+      }
 
       let settled = false;
       const done = (ok) => {
@@ -680,27 +863,35 @@ class PlayTraceRecorder {
       this.lastSysCpu = nextSys;
 
       if (this.proc && this.proc.pid) {
+        const pid = this.proc.pid;
         const cores = Math.max(1, os.cpus().length);
         let pct = 0;
         if (win32ReadProcessCpuMs) {
-          const totalMs = win32ReadProcessCpuMs(this.proc.pid);
+          const totalMs = win32ReadProcessCpuMs(pid);
           const nowTs = Date.now();
           if (totalMs != null) {
             if (
               this.lastProcCpu &&
-              this.lastProcCpu.pid === this.proc.pid &&
+              this.lastProcCpu.pid === pid &&
               nowTs > this.lastProcCpu.ts
             ) {
               const deltaCpuMs = Math.max(0, totalMs - this.lastProcCpu.totalMs);
               const deltaWallMs = nowTs - this.lastProcCpu.ts;
               pct = (deltaCpuMs / (deltaWallMs * cores)) * 100;
             }
-            this.lastProcCpu = { pid: this.proc.pid, totalMs, ts: nowTs };
+            this.lastProcCpu = { pid, totalMs, ts: nowTs };
           }
+          this.recorderCpuPct = Number(Math.max(0, Math.min(100, pct)).toFixed(2));
+          this.cpuSamples.push(this.recorderCpuPct);
+          if (this.cpuSamples.length > 300) this.cpuSamples.shift();
+        } else if (process.platform === "darwin") {
+          readMacProcessCpuPct(pid, cores).then((macPct) => {
+            if (!this.proc || this.proc.pid !== pid) return;
+            this.recorderCpuPct = Number(macPct.toFixed(2));
+            this.cpuSamples.push(this.recorderCpuPct);
+            if (this.cpuSamples.length > 300) this.cpuSamples.shift();
+          });
         }
-        this.recorderCpuPct = Number(Math.max(0, Math.min(100, pct)).toFixed(2));
-        this.cpuSamples.push(this.recorderCpuPct);
-        if (this.cpuSamples.length > 300) this.cpuSamples.shift();
       } else {
         this.lastProcCpu = null;
         this.recorderCpuPct = 0;
@@ -726,130 +917,166 @@ class PlayTraceRecorder {
     isManualTest = false,
     captureMode = "gfxcapture",
   }) {
-    if (this.proc) {
+    if (this.proc || this.isStarting) {
       return { ok: false, error: "Recording is already running." };
     }
 
-    const capCheck = this.enforceBufferCap();
-    if (!capCheck.ok) {
-      this.emitStatus();
-      return { ok: false, error: capCheck.reason };
-    }
-
-    const ff = this.getFfmpeg();
-    if (!ff.ok) {
-      this.lastError = ff.error;
-      this.state = "error";
-      this.emitStatus();
-      return { ok: false, error: ff.error };
-    }
-
-    const probe = await this.probeEncoders();
-    if (!probe.ok || !probe.encoder) {
-      this.lastError = probe.error || "No encoder available.";
-      this.state = "error";
-      this.emitStatus();
-      return { ok: false, error: this.lastError };
-    }
-
-    const now = new Date();
-    const gameName = app?.name || "Desktop Test";
-    const gameId = app?.id || "manual:test";
-    const slug = slugifyGameName(gameName);
-    const dateStamp = getDateStamp(now);
-    const timeStamp = getTimeStamp(now);
-    const sessionId = crypto.randomUUID();
-    const resolution = this.settings.resolution;
-    const fps = this.settings.fps;
-    const { width, height } = RESOLUTION_MAP[resolution] || RESOLUTION_MAP["1080p"];
-    const bitrateKbps = getBitrateKbps(resolution, fps);
-    const segmentSec = this.settings.chunkMinutes * 60;
-
-    const root = this.getBufferRoot();
-    const recDir = path.join(root, "recording");
-    const outputPattern = path.join(
-      recDir,
-      `${dateStamp}_${slug}_${timeStamp}_chunk_%03d.mp4`,
-    );
-
-    const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
-      encoder: probe.encoder,
-      captureMode,
-      hwnd,
-      monitorIdx,
-      width,
-      height,
-      fps,
-      bitrateKbps,
-    });
-
-    const args = [
-      "-hide_banner",
-      "-loglevel",
-      "warning",
-      "-progress",
-      "pipe:2",
-      "-filter_complex",
-      filterChain,
-      "-map",
-      "[v]",
-      ...encoderArgs,
-      "-f",
-      "segment",
-      "-segment_time",
-      String(segmentSec),
-      "-reset_timestamps",
-      "1",
-      "-segment_start_number",
-      "1",
-      "-segment_format_options",
-      "movflags=+frag_keyframe+empty_moov+default_base_moof",
-      "-segment_list",
-      "pipe:1",
-      "-segment_list_type",
-      "flat",
-      outputPattern,
-    ];
-
-    this.stoppingManual = false;
-    this.lastError = null;
-    this.alert = null;
-    this.segmentBuffer = "";
-    this.stderrBuffer = "";
-    this.slowSpeedSince = null;
-    this.currentSpeed = null;
-    this.liveFps = 0;
-    this.elapsedSec = 0;
-    this.cpuSamples = [];
-    this.activeFilePath = path.join(
-      recDir,
-      `${dateStamp}_${slug}_${timeStamp}_chunk_001.mp4`,
-    );
-    this.activeFileSize = 0;
-    this.lastGrowthAt = Date.now();
-
-    const session = {
-      sessionId,
-      gameName,
-      gameId,
-      app,
-      hwnd,
-      monitorIdx,
-      captureMode,
-      isManualTest,
-      startedAt: now.toISOString(),
-      encoderUsed: probe.encoder,
-      fps,
-      resolution,
-      bitrateKbps,
-      dateStamp,
-      slug,
-      timeStamp,
-      closedFiles: new Set(),
-      finalizePromises: [],
-    };
+    this.isStarting = true;
+    this.abortStartRequested = false;
 
     try {
+      const capCheck = this.enforceBufferCap();
+      if (!capCheck.ok) {
+        this.emitStatus();
+        return { ok: false, error: capCheck.reason };
+      }
+
+      const ff = this.getFfmpeg();
+      if (!ff.ok) {
+        this.lastError = ff.error;
+        this.state = "error";
+        this.emitStatus();
+        return { ok: false, error: ff.error };
+      }
+
+      const probe = await this.probeEncoders();
+      if (this.abortStartRequested) {
+        this.state = "idle";
+        this.emitStatus();
+        return { ok: false, error: "Recording aborted before start." };
+      }
+      if (!probe.ok || !probe.encoder) {
+        this.lastError = probe.error || "No encoder available.";
+        this.state = "error";
+        this.emitStatus();
+        return { ok: false, error: this.lastError };
+      }
+
+      const now = new Date();
+      const gameName = app?.name || "Desktop Test";
+      const gameId = app?.id || "manual:test";
+      const slug = slugifyGameName(gameName);
+      const dateStamp = getDateStamp(now);
+      const timeStamp = getTimeStamp(now);
+      const sessionId = crypto.randomUUID();
+      const resolution = this.settings.resolution;
+      const fps = this.settings.fps;
+      const { width, height } = RESOLUTION_MAP[resolution] || RESOLUTION_MAP["1080p"];
+      const bitrateKbps = getBitrateKbps(resolution, fps);
+      const segmentSec = this.settings.chunkMinutes * 60;
+
+      const isMac = process.platform === "darwin";
+      const resolvedCaptureMode = isMac ? "avfoundation" : captureMode;
+
+      const root = this.getBufferRoot();
+      const recDir = path.join(root, "recording");
+      const outputPattern = path.join(
+        recDir,
+        `${dateStamp}_${slug}_${timeStamp}_chunk_%03d.mp4`,
+      );
+
+      let captureSetupArgs;
+      if (isMac) {
+        const screenIdx =
+          typeof probe.macScreenIdx === "number"
+            ? probe.macScreenIdx
+            : await detectMacScreenDeviceIndex(ff.ffmpegPath, monitorIdx);
+        if (this.abortStartRequested) {
+          this.state = "idle";
+          this.emitStatus();
+          return { ok: false, error: "Recording aborted before start." };
+        }
+        const { inputArgs, vfArgs, encoderArgs } = buildMacCaptureArgs({
+          encoder: probe.encoder,
+          screenIdx,
+          width,
+          height,
+          fps,
+          bitrateKbps,
+        });
+        captureSetupArgs = [...inputArgs, ...vfArgs, ...encoderArgs];
+      } else {
+        const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
+          encoder: probe.encoder,
+          captureMode: resolvedCaptureMode,
+          hwnd,
+          monitorIdx,
+          width,
+          height,
+          fps,
+          bitrateKbps,
+        });
+        captureSetupArgs = [
+          "-filter_complex",
+          filterChain,
+          "-map",
+          "[v]",
+          ...encoderArgs,
+        ];
+      }
+
+      const args = [
+        "-hide_banner",
+        "-loglevel",
+        "warning",
+        "-progress",
+        "pipe:2",
+        ...captureSetupArgs,
+        "-f",
+        "segment",
+        "-segment_time",
+        String(segmentSec),
+        "-reset_timestamps",
+        "1",
+        "-segment_start_number",
+        "1",
+        "-segment_format_options",
+        "movflags=+frag_keyframe+empty_moov+default_base_moof",
+        "-segment_list",
+        "pipe:1",
+        "-segment_list_type",
+        "flat",
+        outputPattern,
+      ];
+
+      this.stoppingManual = false;
+      this.lastError = null;
+      this.alert = null;
+      this.segmentBuffer = "";
+      this.stderrBuffer = "";
+      this.slowSpeedSince = null;
+      this.currentSpeed = null;
+      this.liveFps = 0;
+      this.elapsedSec = 0;
+      this.cpuSamples = [];
+      this.activeFilePath = path.join(
+        recDir,
+        `${dateStamp}_${slug}_${timeStamp}_chunk_001.mp4`,
+      );
+      this.activeFileSize = 0;
+      this.lastGrowthAt = Date.now();
+
+      const session = {
+        sessionId,
+        gameName,
+        gameId,
+        app,
+        hwnd,
+        monitorIdx,
+        captureMode: resolvedCaptureMode,
+        isManualTest,
+        startedAt: now.toISOString(),
+        encoderUsed: probe.encoder,
+        fps,
+        resolution,
+        bitrateKbps,
+        dateStamp,
+        slug,
+        timeStamp,
+        closedFiles: new Set(),
+        finalizePromises: [],
+      };
+
       const child = spawn(ff.ffmpegPath, args, {
         windowsHide: true,
         stdio: ["pipe", "pipe", "pipe"],
@@ -905,23 +1132,29 @@ class PlayTraceRecorder {
             const val = parseFloat(trimmed.replace("speed=", "").replace("x", ""));
             if (Number.isFinite(val)) {
               this.currentSpeed = val;
-              if (val < 1.0) {
+              if (val < 0.9) {
                 if (!this.slowSpeedSince) this.slowSpeedSince = Date.now();
                 else if (Date.now() - this.slowSpeedSince >= SLOW_SPEED_TIMEOUT_MS) {
                   this.lowerProfileHint = true;
-                  this.alert = `Encoding speed stayed below 1.0x (${val.toFixed(2)}x). Consider lowering resolution/FPS next session.`;
+                  this.alert = `Encoding speed dropped below 0.90x (${val.toFixed(2)}x). Consider lowering resolution/FPS next session.`;
                   this.emitStatus();
                 }
               } else {
                 this.slowSpeedSince = null;
               }
             }
-          } else if (
-            !trimmed.includes("=") &&
-            (trimmed.toLowerCase().includes("error") ||
-              trimmed.toLowerCase().includes("failed"))
-          ) {
-            this.lastError = trimmed.slice(0, 220);
+          } else if (!trimmed.includes("=")) {
+            const lower = trimmed.toLowerCase();
+            const isBenignFallback =
+              lower.includes("falling back to default") ||
+              lower.includes("color range not set") ||
+              lower.includes("not enough frames to estimate rate");
+            if (
+              !isBenignFallback &&
+              (lower.includes("error") || lower.includes("failed"))
+            ) {
+              this.lastError = trimmed.slice(0, 220);
+            }
           }
         }
       });
@@ -946,6 +1179,8 @@ class PlayTraceRecorder {
       this.lastError = err.message;
       this.emitStatus();
       return { ok: false, error: err.message };
+    } finally {
+      this.isStarting = false;
     }
   }
 
@@ -1049,6 +1284,7 @@ class PlayTraceRecorder {
     if (wasManual) {
       this.activeSession = null;
       this.state = "idle";
+      this.lastError = null;
       this.currentSpeed = null;
       this.liveFps = 0;
       this.elapsedSec = 0;
@@ -1063,6 +1299,10 @@ class PlayTraceRecorder {
     } else {
       this.activeSession = null;
       this.state = "idle";
+      this.lastError = null;
+      this.currentSpeed = null;
+      this.liveFps = 0;
+      this.elapsedSec = 0;
       this.emitStatus();
     }
   }
@@ -1108,6 +1348,9 @@ class PlayTraceRecorder {
   }
 
   async stopRecording({ isInternalRestart = false } = {}) {
+    if (this.isStarting && !this.proc) {
+      this.abortStartRequested = true;
+    }
     if (!this.proc) {
       this.state = "idle";
       this.activeSession = null;
@@ -1172,7 +1415,9 @@ class PlayTraceRecorder {
       ffmpegVersion: ff.version,
       ffmpegError: ff.ok ? null : ff.error,
       encoder: this.probeResult?.encoder || null,
-      captureMode: this.activeSession?.captureMode || "gfxcapture",
+      captureMode:
+        this.activeSession?.captureMode ||
+        (process.platform === "darwin" ? "avfoundation" : "gfxcapture"),
       activeGame: this.activeSession
         ? {
             name: this.activeSession.gameName,

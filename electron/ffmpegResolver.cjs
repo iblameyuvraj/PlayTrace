@@ -1,3 +1,4 @@
+const { execFileSync } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
@@ -27,12 +28,80 @@ function sha256File(filePath) {
   return hash.digest("hex");
 }
 
+function readBinaryVersion(ffmpegPath) {
+  try {
+    const out = execFileSync(ffmpegPath, ["-version"], {
+      encoding: "utf8",
+      timeout: 2500,
+    });
+    const m = out.match(/ffmpeg version\s+([^\s]+)/i);
+    return m ? m[1] : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /**
- * Resolve ONLY the pinned bundled FFmpeg/FFprobe binaries.
- * Never falls back to PATH (per RECORDING_PLAN.md security & version policy).
+ * Resolve FFmpeg & FFprobe binaries:
+ * - Windows: strictly pinned bundled binaries + SHA-256 verification (never PATH).
+ * - macOS: bundled mac binaries if present, otherwise standard Homebrew/system paths.
  */
 function resolveBundledFfmpeg() {
   if (cachedInfo && cachedInfo.ok) return cachedInfo;
+
+  if (process.platform === "darwin") {
+    const resDir = getFfmpegDir();
+    const candidates = [
+      {
+        dir: path.join(resDir, "mac"),
+        ffmpeg: path.join(resDir, "mac", "ffmpeg"),
+        ffprobe: path.join(resDir, "mac", "ffprobe"),
+      },
+      {
+        dir: resDir,
+        ffmpeg: path.join(resDir, "ffmpeg"),
+        ffprobe: path.join(resDir, "ffprobe"),
+      },
+      {
+        dir: "/opt/homebrew/bin",
+        ffmpeg: "/opt/homebrew/bin/ffmpeg",
+        ffprobe: "/opt/homebrew/bin/ffprobe",
+      },
+      {
+        dir: "/usr/local/bin",
+        ffmpeg: "/usr/local/bin/ffmpeg",
+        ffprobe: "/usr/local/bin/ffprobe",
+      },
+    ];
+
+    for (const c of candidates) {
+      if (fs.existsSync(c.ffmpeg) && fs.existsSync(c.ffprobe)) {
+        const version = readBinaryVersion(c.ffmpeg);
+        cachedInfo = {
+          ok: true,
+          dir: c.dir,
+          ffmpegPath: c.ffmpeg,
+          ffprobePath: c.ffprobe,
+          version,
+          ffmpegSha256: sha256File(c.ffmpeg),
+          ffprobeSha256: sha256File(c.ffprobe),
+          error: null,
+        };
+        return cachedInfo;
+      }
+    }
+
+    return {
+      ok: false,
+      error:
+        "FFmpeg not found on macOS. Install via `brew install ffmpeg` or bundle under resources/ffmpeg/mac/.",
+      dir: resDir,
+      ffmpegPath: "/opt/homebrew/bin/ffmpeg",
+      ffprobePath: "/opt/homebrew/bin/ffprobe",
+      version: null,
+      ffmpegSha256: null,
+    };
+  }
 
   const dir = getFfmpegDir();
   const exeSuffix = process.platform === "win32" ? ".exe" : "";

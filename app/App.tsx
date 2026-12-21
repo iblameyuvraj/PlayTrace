@@ -18,6 +18,7 @@ import { getProfile, type ProfileRecord } from "@/components/supabase/profiles";
 
 export function App() {
   const [showPreloader, setShowPreloader] = useState(true);
+  const [dashboardLoading, setDashboardLoading] = useState(false);
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<ProfileRecord | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
@@ -152,9 +153,21 @@ export function App() {
             }
             setEditingApps(false);
             setActiveTab("home");
-            setShowPreloader(true);
+            setDashboardLoading(true);
+            window.setTimeout(() => setDashboardLoading(false), 750);
           }}
         />
+      );
+    }
+
+    if (dashboardLoading) {
+      return (
+        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-black text-white">
+          <Loader2 className="size-5 animate-spin text-[#FF6A00]" />
+          <p className="font-mono text-xs uppercase tracking-widest text-zinc-400">
+            Loading Dashboard...
+          </p>
+        </div>
       );
     }
 

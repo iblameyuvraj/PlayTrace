@@ -9,6 +9,7 @@ const {
   screen,
   session,
   shell,
+  systemPreferences,
 } = require("electron");
 const { execSync } = require("child_process");
 const crypto = require("crypto");
@@ -260,8 +261,18 @@ function buildCombinedStatus() {
     ? uploader.getSummary()
     : { status: "idle", readyCount: 0, readyBytes: 0 };
 
+  let screenPermission = "granted";
+  if (process.platform === "darwin") {
+    try {
+      screenPermission = systemPreferences?.getMediaAccessStatus?.("screen") || "unknown";
+    } catch {
+      screenPermission = "unknown";
+    }
+  }
+
   return {
     ...rec,
+    screenPermission,
     watcherActive: Boolean(watcher?.timer),
     isGameFocused,
     activeWindowExe: lastActiveWindow?.exeName || null,
@@ -348,6 +359,7 @@ function computeOverlayBounds() {
 function applyOverlayBounds() {
   if (!overlayWindow || overlayWindow.isDestroyed()) return;
   overlayWindow.setBounds(computeOverlayBounds(), false);
+  overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
 }
 
 function createOverlayWindow() {
@@ -368,6 +380,9 @@ function createOverlayWindow() {
     frame: false,
     transparent: true,
     backgroundColor: "#00000000",
+    ...(process.platform === "darwin"
+      ? { type: "panel", hiddenInMissionControl: true }
+      : {}),
     resizable: false,
     movable: false,
     minimizable: false,
@@ -385,13 +400,18 @@ function createOverlayWindow() {
     },
   });
 
-  overlayWindow.setAlwaysOnTop(true, "screen-saver");
-  overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+  overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
+  overlayWindow.setVisibleOnAllWorkspaces(true, {
+    visibleOnFullScreen: true,
+    skipTransformProcessType: true,
+  });
 
   overlayWindow.once("ready-to-show", () => {
     if (overlayWindow && !overlayWindow.isDestroyed() && overlayEnabled) {
       applyOverlayBounds();
+      overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
       overlayWindow.showInactive();
+      overlayWindow.moveTop();
       overlayWindow.webContents.send("overlay:expanded", overlayExpanded);
       overlayWindow.webContents.send("recorder:status", buildCombinedStatus());
     }
@@ -518,10 +538,14 @@ function initCaptureSubsystem() {
     },
     onGameFocusChanged: (focused) => {
       isGameFocused = focused;
+      if (overlayEnabled && overlayWindow && !overlayWindow.isDestroyed()) {
+        overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
+        overlayWindow.moveTop();
+      }
       broadcastStatus();
     },
     onGameReady: ({ app: matchedApp, hwnd }) => {
-      if (recorder.proc) return;
+      if (recorder.proc || recorder.isStarting) return;
       recorder.startRecording({
         app: matchedApp,
         hwnd,
@@ -529,7 +553,10 @@ function initCaptureSubsystem() {
       });
     },
     onFocusLostTimeout: () => {
-      if (recorder.proc && !recorder.activeSession?.isManualTest) {
+      if (
+        (recorder.proc || recorder.isStarting) &&
+        !recorder.activeSession?.isManualTest
+      ) {
         recorder.stopRecording();
       }
     },
@@ -562,6 +589,13 @@ function initCaptureSubsystem() {
 
 // IPC Handlers
 ipcMain.handle("system:getInfo", async () => getSystemInfo());
+ipcMain.handle("system:openScreenPermission", async () => {
+  if (process.platform === "darwin") {
+    await shell.openExternal(
+      "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
+    );
+  }
+});
 ipcMain.handle("apps:discover", async () => await discoverInstalledApps());
 ipcMain.handle("apps:pickCustom", async () => await pickCustomApp(mainWindow));
 ipcMain.handle("apps:resolveIcons", async (_e, targets) => await resolveAppIcons(targets));
@@ -642,7 +676,8 @@ ipcMain.handle("overlay:setExpanded", async (_e, expanded) => {
   overlayExpanded = Boolean(expanded);
   if (overlayWindow && !overlayWindow.isDestroyed()) {
     applyOverlayBounds();
-    overlayWindow.setAlwaysOnTop(true, "screen-saver");
+    overlayWindow.setAlwaysOnTop(true, "screen-saver", 1);
+    overlayWindow.moveTop();
     overlayWindow.webContents.send("overlay:expanded", overlayExpanded);
   }
   return overlayExpanded;

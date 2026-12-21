@@ -42,7 +42,8 @@ export interface RecorderStatus {
   ffmpegVersion: string | null;
   ffmpegError: string | null;
   encoder: string | null;
-  captureMode: "gfxcapture" | "ddagrab";
+  captureMode: "gfxcapture" | "ddagrab" | "avfoundation";
+  screenPermission?: "granted" | "denied" | "restricted" | "not-determined" | "unknown";
   activeGame: {
     name: string;
     id: string;
@@ -116,6 +117,7 @@ declare global {
       isElectron: boolean;
       platform: string;
       getSystemInfo: () => Promise<NativeSystemInfo>;
+      openScreenPermissionSettings: () => Promise<void>;
       discoverApps: () => Promise<DiscoveredApp[]>;
       pickCustomApp: () => Promise<DiscoveredApp | null>;
       resolveAppIcons: (

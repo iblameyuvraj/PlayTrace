@@ -4,6 +4,8 @@ contextBridge.exposeInMainWorld("electronAPI", {
   isElectron: true,
   platform: process.platform,
   getSystemInfo: () => ipcRenderer.invoke("system:getInfo"),
+  openScreenPermissionSettings: () =>
+    ipcRenderer.invoke("system:openScreenPermission"),
   discoverApps: () => ipcRenderer.invoke("apps:discover"),
   pickCustomApp: () => ipcRenderer.invoke("apps:pickCustom"),
   resolveAppIcons: (targets) => ipcRenderer.invoke("apps:resolveIcons", targets),

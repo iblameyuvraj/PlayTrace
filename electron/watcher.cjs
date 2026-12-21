@@ -1,8 +1,38 @@
+const { execFile } = require("child_process");
 const path = require("path");
+const { promisify } = require("util");
+
+const execFileAsync = promisify(execFile);
 
 const POLL_INTERVAL_MS = 2000;
 const FOCUS_START_MATCHES = 2; // Start after 2 consecutive matching checks (~4s)
-const FOCUS_LOST_STOP_MS = 20000; // Wait 20s after focus loss before stopping
+const FOCUS_LOST_STOP_MS = process.platform === "darwin" ? 8000 : 20000;
+const OWN_APP_FOCUS_STOP_MS = 3000;
+
+function isPidAlive(pid) {
+  if (!pid || typeof pid !== "number" || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function isOwnAppWindow(win) {
+  if (!win) return false;
+  const base = path.basename(win.exePath || "").toLowerCase();
+  const appName = String(win.appName || "").toLowerCase();
+  const bundleId = String(win.bundleId || "").toLowerCase();
+  return (
+    base === "playtrace.exe" ||
+    base === "electron.exe" ||
+    appName === "playtrace" ||
+    appName === "electron" ||
+    bundleId === "com.github.electron" ||
+    bundleId === "com.yuvrajsoni.playtrace"
+  );
+}
 
 const BLOCKED_LAUNCHER_EXES = new Set([
   "riotclientservices.exe",
@@ -29,9 +59,36 @@ const BLOCKED_LAUNCHER_EXES = new Set([
   "electron.exe",
 ]);
 
-function isBlockedLauncher(exePath) {
+const BLOCKED_MAC_BUNDLE_IDS = new Set([
+  "com.github.electron",
+  "com.yuvrajsoni.playtrace",
+  "com.valvesoftware.steam",
+  "com.valvesoftware.steam.helper",
+  "com.epicgames.epicgameslauncher",
+  "com.riotgames.riotgames.riotclient",
+  "net.battle.app",
+]);
+
+const BLOCKED_MAC_APP_NAMES = new Set([
+  "playtrace",
+  "electron",
+  "steam",
+  "epic games launcher",
+  "riot client",
+  "battle.net",
+]);
+
+function isBlockedLauncher(exePath, winMeta = null) {
   const base = path.basename(exePath || "").toLowerCase();
-  return BLOCKED_LAUNCHER_EXES.has(base);
+  if (BLOCKED_LAUNCHER_EXES.has(base)) return true;
+
+  if (process.platform === "darwin" && winMeta) {
+    const bid = String(winMeta.bundleId || "").toLowerCase();
+    const appName = String(winMeta.appName || "").toLowerCase();
+    if (bid && BLOCKED_MAC_BUNDLE_IDS.has(bid)) return true;
+    if (appName && BLOCKED_MAC_APP_NAMES.has(appName)) return true;
+  }
+  return false;
 }
 
 function normalizeWinPath(p) {
@@ -103,7 +160,7 @@ function createWin32Probe() {
       return realPid;
     };
 
-    return function getForegroundWindowInfo() {
+    return async function getForegroundWindowInfo() {
       const hwndPtr = GetForegroundWindow();
       if (!hwndPtr) return null;
       const hwnd = koffi.address(hwndPtr);
@@ -116,8 +173,7 @@ function createWin32Probe() {
 
       let exePath = getExePathForPid(pid);
 
-      // Windows Store / UWP apps (e.g. Solitaire & Casual Games) run inside ApplicationFrameHost.exe.
-      // Resolve the real child app PID via EnumChildWindows while keeping the outer HWND for gfxcapture!
+      // Windows Store / UWP apps run inside ApplicationFrameHost.exe.
       if (path.basename(exePath || "").toLowerCase() === "applicationframehost.exe") {
         const childPid = resolveUwpChildPid(hwndPtr, pid);
         if (childPid) {
@@ -142,15 +198,77 @@ function createWin32Probe() {
   }
 }
 
+/**
+ * macOS native frontmost app probe via `lsappinfo`.
+ * Requires zero AppleEvents / Automation permission popups.
+ */
+function createMacProbe() {
+  if (process.platform !== "darwin") return null;
+
+  return async function getMacFrontAppInfo() {
+    try {
+      const { stdout: frontAsn } = await execFileAsync("lsappinfo", ["front"], {
+        timeout: 1500,
+      });
+      const asn = String(frontAsn || "").trim();
+      if (!asn) return null;
+
+      const { stdout: infoOut } = await execFileAsync(
+        "lsappinfo",
+        [
+          "info",
+          "-only",
+          "name,bundleid,bundlepath,executablepath,pid",
+          asn,
+        ],
+        { timeout: 1500 },
+      );
+
+      const headerMatch = infoOut.match(/^"([^"]+)"/);
+      const bundleIdMatch = infoOut.match(/bundleID="([^"]*)"/);
+      const bundlePathMatch = infoOut.match(/bundle path="([^"]*)"/);
+      const execPathMatch = infoOut.match(/executable path="([^"]*)"/);
+      const pidMatch = infoOut.match(/\bpid\s*=\s*(\d+)/);
+
+      const appName = headerMatch ? headerMatch[1].trim() : "";
+      const bundleId = bundleIdMatch ? bundleIdMatch[1].trim() : "";
+      const bundlePath = bundlePathMatch ? bundlePathMatch[1].trim() : "";
+      const exePath = execPathMatch ? execPathMatch[1].trim() : bundlePath;
+      const pid = pidMatch ? Number(pidMatch[1]) : 0;
+
+      if (!appName && !bundleId && !exePath) return null;
+
+      return {
+        hwnd: null,
+        pid,
+        appName,
+        bundleId,
+        bundlePath,
+        exePath,
+        exeName: appName || path.basename(bundlePath || exePath || ""),
+      };
+    } catch {
+      return null;
+    }
+  };
+}
+
 class ForegroundWatcher {
   constructor(callbacks = {}) {
     this.callbacks = callbacks;
     this.selectedApps = [];
     this.timer = null;
-    this.probe = createWin32Probe();
+    this.tickInFlight = false;
+    this.probe =
+      process.platform === "win32"
+        ? createWin32Probe()
+        : process.platform === "darwin"
+          ? createMacProbe()
+          : null;
     this.consecutiveMatches = 0;
     this.pendingAppId = null;
     this.activeApp = null;
+    this.activePid = null;
     this.focusLostSince = null;
     this.isGameFocused = false;
     this.lastWindow = null;
@@ -160,8 +278,45 @@ class ForegroundWatcher {
     this.selectedApps = Array.isArray(apps) ? apps : [];
   }
 
-  matchApp(exePath) {
-    if (!exePath || isBlockedLauncher(exePath)) return null;
+  matchApp(win) {
+    if (!win) return null;
+    const exePath = win.exePath || "";
+    if (isBlockedLauncher(exePath, win)) return null;
+
+    if (process.platform === "darwin") {
+      const winBundleId = String(win.bundleId || "").toLowerCase();
+      const winBundlePath = String(win.bundlePath || "").replace(/\/+$/, "").toLowerCase();
+      const winExePath = String(exePath).toLowerCase();
+      const winAppName = String(win.appName || "").toLowerCase();
+      const winExeBase = path.basename(winExePath);
+
+      for (const app of this.selectedApps) {
+        if (!app) continue;
+        const appId = String(app.id || "").toLowerCase();
+        const appPath = String(app.path || "").replace(/\/+$/, "").toLowerCase();
+        const appExe = path.basename(String(app.executable || "")).toLowerCase();
+        const appName = String(app.name || "").toLowerCase();
+
+        if (winBundleId && appId && winBundleId === appId) {
+          return app;
+        }
+        if (appPath) {
+          if (winBundlePath && winBundlePath === appPath) return app;
+          if (winExePath && (winExePath === appPath || winExePath.startsWith(`${appPath}/`))) {
+            return app;
+          }
+        }
+        if (appExe && winExeBase && appExe === winExeBase) {
+          return app;
+        }
+        if (appName && winAppName && appName === winAppName) {
+          return app;
+        }
+      }
+      return null;
+    }
+
+    if (!exePath) return null;
     const normExe = normalizeWinPath(exePath);
     const exeBase = path.basename(normExe);
 
@@ -192,8 +347,10 @@ class ForegroundWatcher {
 
   start() {
     if (this.timer || !this.probe) return;
-    this.timer = setInterval(() => this.tick(), POLL_INTERVAL_MS);
-    this.tick();
+    this.timer = setInterval(() => {
+      this.tick().catch(() => {});
+    }, POLL_INTERVAL_MS);
+    this.tick().catch(() => {});
   }
 
   stop() {
@@ -201,9 +358,11 @@ class ForegroundWatcher {
       clearInterval(this.timer);
       this.timer = null;
     }
+    this.tickInFlight = false;
     this.consecutiveMatches = 0;
     this.pendingAppId = null;
     this.activeApp = null;
+    this.activePid = null;
     this.focusLostSince = null;
     this.setGameFocused(false);
   }
@@ -214,69 +373,90 @@ class ForegroundWatcher {
     this.callbacks.onGameFocusChanged?.(focused);
   }
 
-  tick() {
-    if (!this.probe) return;
-    const win = this.probe();
-    this.lastWindow = win;
-    const matched = win?.exePath ? this.matchApp(win.exePath) : null;
+  async tick() {
+    if (!this.probe || this.tickInFlight) return;
+    this.tickInFlight = true;
+    try {
+      const win = await this.probe();
+      this.lastWindow = win;
+      const matched = win ? this.matchApp(win) : null;
 
-    this.callbacks.onTick?.({
-      window: win,
-      matchedApp: matched,
-      isGameFocused: Boolean(matched),
-    });
+      this.callbacks.onTick?.({
+        window: win,
+        matchedApp: matched,
+        isGameFocused: Boolean(matched),
+      });
 
-    if (matched) {
-      this.focusLostSince = null;
-      this.setGameFocused(true);
+      if (matched) {
+        this.focusLostSince = null;
+        this.setGameFocused(true);
 
-      if (this.activeApp && this.activeApp.id === matched.id) {
-        // Keep active session alive with updated HWND
-        this.callbacks.onActiveGameAlive?.({
-          app: matched,
-          hwnd: win.hwnd,
-          pid: win.pid,
-          exePath: win.exePath,
-        });
+        if (this.activeApp && this.activeApp.id === matched.id) {
+          this.activePid = win.pid || this.activePid;
+          this.callbacks.onActiveGameAlive?.({
+            app: matched,
+            hwnd: win.hwnd,
+            pid: win.pid,
+            exePath: win.exePath,
+          });
+          return;
+        }
+
+        if (this.pendingAppId === matched.id) {
+          this.consecutiveMatches += 1;
+        } else {
+          this.pendingAppId = matched.id;
+          this.consecutiveMatches = 1;
+        }
+
+        if (this.consecutiveMatches >= FOCUS_START_MATCHES) {
+          this.activeApp = matched;
+          this.activePid = win.pid || null;
+          this.pendingAppId = null;
+          this.consecutiveMatches = 0;
+          this.callbacks.onGameReady?.({
+            app: matched,
+            hwnd: win.hwnd,
+            pid: win.pid,
+            exePath: win.exePath,
+          });
+        }
         return;
       }
 
-      if (this.pendingAppId === matched.id) {
-        this.consecutiveMatches += 1;
-      } else {
-        this.pendingAppId = matched.id;
-        this.consecutiveMatches = 1;
-      }
+      // No match in foreground
+      this.pendingAppId = null;
+      this.consecutiveMatches = 0;
+      this.setGameFocused(false);
 
-      if (this.consecutiveMatches >= FOCUS_START_MATCHES) {
-        this.activeApp = matched;
-        this.pendingAppId = null;
-        this.consecutiveMatches = 0;
-        this.callbacks.onGameReady?.({
-          app: matched,
-          hwnd: win.hwnd,
-          pid: win.pid,
-          exePath: win.exePath,
-        });
-      }
-      return;
-    }
+      if (this.activeApp) {
+        // If the game process itself exited, stop immediately instead of waiting
+        if (this.activePid && !isPidAlive(this.activePid)) {
+          const lostApp = this.activeApp;
+          this.activeApp = null;
+          this.activePid = null;
+          this.focusLostSince = null;
+          this.callbacks.onFocusLostTimeout?.({ app: lostApp, reason: "exited" });
+          return;
+        }
 
-    // No match in foreground
-    this.pendingAppId = null;
-    this.consecutiveMatches = 0;
-    this.setGameFocused(false);
+        const timeoutMs = isOwnAppWindow(win)
+          ? OWN_APP_FOCUS_STOP_MS
+          : FOCUS_LOST_STOP_MS;
 
-    if (this.activeApp) {
-      if (!this.focusLostSince) {
-        this.focusLostSince = Date.now();
-        this.callbacks.onFocusLost?.({ app: this.activeApp });
-      } else if (Date.now() - this.focusLostSince >= FOCUS_LOST_STOP_MS) {
-        const lostApp = this.activeApp;
-        this.activeApp = null;
-        this.focusLostSince = null;
-        this.callbacks.onFocusLostTimeout?.({ app: lostApp });
+        if (!this.focusLostSince) {
+          this.focusLostSince = Date.now();
+          this.callbacks.onFocusLost?.({ app: this.activeApp });
+        } else if (Date.now() - this.focusLostSince >= timeoutMs) {
+          const lostApp = this.activeApp;
+          this.activeApp = null;
+          this.activePid = null;
+          this.focusLostSince = null;
+          this.callbacks.onFocusLostTimeout?.({ app: lostApp, reason: "focus_lost" });
+        }
       }
+    } finally {
+      this.tickInFlight = false;
     }
   }
 }
