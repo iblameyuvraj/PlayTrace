@@ -27,14 +27,82 @@ export interface DiscoveredApp {
   icon: string | null;
 }
 
+export interface CaptureSettings {
+  resolution: "720p" | "1080p";
+  fps: 30 | 60;
+  chunkMinutes: 5 | 10;
+  maxBufferGb: number;
+  pauseUploadsWhileGaming: boolean;
+  allowSoftwareFallback: boolean;
+}
+
+export interface ConsentState {
+  accepted: boolean;
+  consentId: string | null;
+  acceptedAt: string | null;
+  isAdultOrParentalVerified: boolean;
+}
+
+export interface RecorderStatus {
+  state: "idle" | "probing" | "recording" | "stopping" | "error";
+  ffmpegOk: boolean;
+  ffmpegVersion: string | null;
+  ffmpegError: string | null;
+  encoder: string | null;
+  captureMode: "gfxcapture" | "ddagrab";
+  activeGame: {
+    name: string;
+    id: string;
+    sessionId: string;
+    consentId: string;
+    startedAt: string;
+    isManualTest: boolean;
+  } | null;
+  systemCpuPct: number;
+  recorderCpuPct: number;
+  encodingSpeed: number | null;
+  liveFps: number;
+  elapsedSec: number;
+  lowerProfileHint: boolean;
+  pendingUploadBytes: number;
+  totalBufferBytes: number;
+  freeDiskGb: number | null;
+  settings: Partial<CaptureSettings>;
+  lastError: string | null;
+  alert: string | null;
+  consent: ConsentState;
+  watcherActive: boolean;
+  isGameFocused: boolean;
+  activeWindowExe: string | null;
+  detectedGame: {
+    id: string;
+    name: string;
+    executable: string;
+  } | null;
+  upload: {
+    status: "idle" | "paused_gaming" | "awaiting_endpoint";
+    readyCount: number;
+    readyBytes: number;
+  };
+}
+
 export interface LocalRecordingItem {
   id: string;
   fileName: string;
   path: string;
+  mediaUrl?: string;
   status: "pending_upload" | "uploaded" | "recording";
   gameName: string;
   gameId?: string;
   durationSec?: number | null;
+  encoderUsed?: string | null;
+  fps?: number | null;
+  resolution?: string | null;
+  bitrateKbps?: number | null;
+  avgCpuPct?: number | null;
+  sha256?: string | null;
+  sessionId?: string | null;
+  consentId?: string | null;
   sizeBytes: number;
   createdAt: string;
 }
@@ -63,8 +131,42 @@ declare global {
       resolveAppIcons: (
         targets: AppIconTarget[],
       ) => Promise<Record<string, string>>;
+      syncSelectedApps: (
+        apps: Omit<DiscoveredApp, "icon">[],
+      ) => Promise<{ ok: boolean; count: number }>;
       listRecordings: () => Promise<LocalRecordingsResponse>;
       openRecordingsFolder: (targetPath?: string) => Promise<void>;
+      openRecordingFile: (targetPath: string) => Promise<boolean>;
+      getSettings: () => Promise<CaptureSettings>;
+      updateSettings: (
+        patch: Partial<CaptureSettings>,
+      ) => Promise<CaptureSettings | null>;
+      getConsent: () => Promise<ConsentState>;
+      acceptConsent: (options: {
+        isAdultOrParentalVerified: boolean;
+      }) => Promise<ConsentState>;
+      revokeConsent: () => Promise<ConsentState>;
+      getRecorderStatus: () => Promise<RecorderStatus>;
+      probeEncoder: (force?: boolean) => Promise<{
+        ok: boolean;
+        encoder: string | null;
+        error?: string;
+      }>;
+      startTestRecording: () => Promise<{ ok: boolean; error?: string }>;
+      stopRecording: () => Promise<{ ok: boolean }>;
+      showMainWindow: () => Promise<void>;
+      getOverlayEnabled: () => Promise<boolean>;
+      setOverlayEnabled: (enabled: boolean) => Promise<boolean>;
+      setOverlayExpanded: (expanded: boolean) => Promise<boolean>;
+      overlayDragStart: () => void;
+      overlayDragMove: (deltaY: number) => void;
+      overlayDragEnd: () => void;
+      onOverlayExpanded: (
+        callback: (expanded: boolean) => void,
+      ) => () => void;
+      onRecorderStatus: (
+        callback: (status: RecorderStatus) => void,
+      ) => () => void;
     };
   }
 }

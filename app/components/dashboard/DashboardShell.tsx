@@ -1,4 +1,4 @@
-import { useState, type CSSProperties, type ReactNode } from "react";
+import { useEffect, useState, type CSSProperties, type ReactNode } from "react";
 import {
   Film,
   Home,
@@ -6,7 +6,9 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Settings,
+  Square,
 } from "lucide-react";
+import type { RecorderStatus } from "@/vite-env";
 
 export type DashboardTab = "home" | "recordings" | "settings" | "about";
 
@@ -28,6 +30,13 @@ const NAV_ITEMS: {
   { id: "about", label: "About", icon: Info },
 ];
 
+function formatElapsed(sec: number): string {
+  const s = Math.max(0, Math.floor(sec || 0));
+  const m = Math.floor(s / 60);
+  const rem = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(rem).padStart(2, "0")}`;
+}
+
 export function DashboardShell({
   activeTab,
   onTabChange,
@@ -35,6 +44,64 @@ export function DashboardShell({
   children,
 }: DashboardShellProps) {
   const [collapsed, setCollapsed] = useState(false);
+  const [status, setStatus] = useState<RecorderStatus | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    window.electronAPI
+      ?.getRecorderStatus?.()
+      .then((next) => {
+        if (active) setStatus(next);
+      })
+      .catch(() => {});
+
+    const unsub = window.electronAPI?.onRecorderStatus?.((next) => {
+      if (active) setStatus(next);
+    });
+    return () => {
+      active = false;
+      unsub?.();
+    };
+  }, []);
+
+  const isRecording = status?.state === "recording";
+  const isStopping = status?.state === "stopping";
+  const isProbing = status?.state === "probing";
+  const isError = status?.state === "error";
+  const consentAccepted = Boolean(status?.consent?.accepted);
+  const waitingConsentForGame = Boolean(status?.detectedGame && !consentAccepted && !isRecording);
+
+  const targetFps = status?.settings?.fps ?? 60;
+  const targetRes = status?.settings?.resolution ?? "1080p";
+  const liveFps = status?.liveFps ?? 0;
+  const speed = status?.encodingSpeed;
+  const speedHealthy = speed == null || speed >= 0.98;
+
+  const statusDotClass = isRecording
+    ? "bg-red-500 animate-pulse"
+    : waitingConsentForGame || isError
+      ? "bg-amber-400"
+      : consentAccepted
+        ? "bg-emerald-400"
+        : "bg-zinc-500";
+
+  const statusTitle = isRecording
+    ? "Recording"
+    : isStopping
+      ? "Saving..."
+      : isProbing
+        ? "Probing..."
+        : isError
+          ? "Error"
+          : waitingConsentForGame
+            ? "Consent needed"
+            : consentAccepted
+              ? "Armed"
+              : "Idle";
+
+  const handleQuickStop = () => {
+    window.electronAPI?.stopRecording?.().catch(() => {});
+  };
 
   return (
     <div className="flex min-h-screen w-full flex-col bg-[#080809] text-white">
@@ -44,10 +111,20 @@ export function DashboardShell({
         style={{ WebkitAppRegion: "drag" } as CSSProperties}
       >
         <div className="flex items-center gap-2 pl-[68px]">
-          <span className="inline-block size-1.5 rounded-full bg-[#FF6A00]" />
+          <span
+            className={`inline-block size-1.5 rounded-full ${
+              isRecording ? "bg-red-500 animate-pulse" : "bg-[#FF6A00]"
+            }`}
+          />
           <span className="font-mono text-[11px] font-medium tracking-wider text-zinc-400">
             PlayTrace
           </span>
+          {isRecording ? (
+            <span className="ml-1 rounded bg-red-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-red-300">
+              REC {formatElapsed(status?.elapsedSec ?? 0)} •{" "}
+              {liveFps > 0 ? `${liveFps} fps` : `${targetFps} fps`}
+            </span>
+          ) : null}
         </div>
 
         <span className="font-mono text-[10.5px] text-zinc-500">
@@ -59,7 +136,7 @@ export function DashboardShell({
         {/* Toggleable Collapsible Sidebar */}
         <aside
           className={`flex shrink-0 flex-col border-r border-white/[0.08] bg-[#0b0b0d] p-3 transition-[width] duration-200 ease-out ${
-            collapsed ? "w-[72px]" : "w-60"
+            collapsed ? "w-[72px]" : "w-64"
           }`}
         >
           {/* Top Sidebar: ONLY Logo + Collapse Toggle */}
@@ -123,6 +200,143 @@ export function DashboardShell({
               );
             })}
           </nav>
+
+          {/* Live Recording Status & Telemetry Card */}
+          <div className="mt-auto pt-4">
+            {collapsed ? (
+              <div
+                title={`${statusTitle}${isRecording ? ` • ${liveFps || targetFps} fps • ${formatElapsed(status?.elapsedSec ?? 0)}` : ""}`}
+                className="flex flex-col items-center gap-1.5 rounded-xl border border-white/[0.08] bg-[#111116] py-2.5"
+              >
+                <span className={`size-2.5 rounded-full ${statusDotClass}`} />
+                <span className="font-mono text-[9.5px] text-zinc-400">
+                  {isRecording
+                    ? `${Math.round(liveFps || targetFps)}`
+                    : statusTitle === "Armed"
+                      ? "ARM"
+                      : "OFF"}
+                </span>
+              </div>
+            ) : (
+              <div
+                className={`rounded-2xl border p-3.5 transition ${
+                  isRecording
+                    ? "border-red-500/35 bg-red-500/[0.06]"
+                    : waitingConsentForGame
+                      ? "border-amber-500/30 bg-amber-500/[0.05]"
+                      : "border-white/[0.08] bg-[#111116]"
+                }`}
+              >
+                {/* Status Header */}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-2">
+                    <span
+                      className={`size-2 shrink-0 rounded-full ${statusDotClass}`}
+                    />
+                    <span className="truncate font-mono text-[10.5px] font-semibold uppercase tracking-wider text-white">
+                      {statusTitle}
+                    </span>
+                  </div>
+                  {isRecording ? (
+                    <span className="shrink-0 font-mono text-[10.5px] text-red-300">
+                      {formatElapsed(status?.elapsedSec ?? 0)}
+                    </span>
+                  ) : (
+                    <span className="shrink-0 font-mono text-[10px] text-zinc-500">
+                      {targetRes}
+                    </span>
+                  )}
+                </div>
+
+                {/* Active or Detected Game */}
+                {isRecording && status?.activeGame ? (
+                  <p className="mt-1.5 truncate text-xs font-medium text-white">
+                    {status.activeGame.name}
+                  </p>
+                ) : waitingConsentForGame && status?.detectedGame ? (
+                  <p className="mt-1.5 truncate text-[11px] text-amber-200">
+                    {status.detectedGame.name} open — accept consent
+                  </p>
+                ) : (
+                  <p className="mt-1.5 truncate font-mono text-[10.5px] text-zinc-500">
+                    {status?.activeWindowExe
+                      ? `Focus: ${status.activeWindowExe}`
+                      : status?.watcherActive
+                        ? "Watching foreground..."
+                        : "Watcher idle"}
+                  </p>
+                )}
+
+                {/* Metrics Grid */}
+                <div className="mt-3 grid grid-cols-2 gap-2 border-t border-white/[0.06] pt-2.5 font-mono text-[10.5px]">
+                  <div>
+                    <p className="text-[9.5px] uppercase text-zinc-500">FPS</p>
+                    <p className="font-semibold text-white">
+                      {isRecording ? liveFps.toFixed(1) : "--"}
+                      <span className="font-normal text-zinc-500">
+                        /{targetFps}
+                      </span>
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-[9.5px] uppercase text-zinc-500">
+                      Speed
+                    </p>
+                    <p
+                      className={`font-semibold ${
+                        speed == null
+                          ? "text-zinc-400"
+                          : speedHealthy
+                            ? "text-emerald-300"
+                            : "text-amber-300"
+                      }`}
+                    >
+                      {speed != null ? `${speed.toFixed(2)}x` : "--"}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-[9.5px] uppercase text-zinc-500">
+                      Encoder
+                    </p>
+                    <p className="truncate font-medium text-zinc-200">
+                      {status?.encoder || "unprobed"}
+                    </p>
+                  </div>
+
+                  <div>
+                    <p className="text-[9.5px] uppercase text-zinc-500">
+                      CPU (S/R)
+                    </p>
+                    <p className="font-medium text-zinc-200">
+                      {Math.round(status?.systemCpuPct ?? 0)}%/
+                      {(status?.recorderCpuPct ?? 0).toFixed(1)}%
+                    </p>
+                  </div>
+                </div>
+
+                {/* Quick Stop / Queue Footer */}
+                {isRecording ? (
+                  <button
+                    type="button"
+                    onClick={handleQuickStop}
+                    className="mt-3 flex w-full items-center justify-center gap-1.5 rounded-lg border border-red-500/40 bg-red-500/15 py-1.5 text-[11px] font-semibold text-red-200 transition hover:bg-red-500/25 cursor-pointer"
+                  >
+                    <Square className="size-2.5 fill-current" />
+                    <span>Stop Recording</span>
+                  </button>
+                ) : (status?.upload?.readyCount ?? 0) > 0 ? (
+                  <div className="mt-2.5 flex items-center justify-between border-t border-white/[0.06] pt-2 font-mono text-[10px] text-zinc-400">
+                    <span>Queue</span>
+                    <span className="text-zinc-200">
+                      {status?.upload?.readyCount} pending
+                    </span>
+                  </div>
+                ) : null}
+              </div>
+            )}
+          </div>
         </aside>
 
         {/* Main Content Pane */}

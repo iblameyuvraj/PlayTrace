@@ -160,6 +160,10 @@ const KNOWN_GAME_KEYWORDS = [
   "terraria",
   "hades",
   "chess",
+  "solitaire",
+  "mahjong",
+  "candy crush",
+  "sudoku",
   "asphalt",
   "genshin",
   "honkai",
@@ -671,7 +675,157 @@ async function discoverWindowsApps() {
     await walkShortcuts(dir);
   }
 
+  // 5. Microsoft Store / UWP (MSIX) games & apps
+  await discoverWindowsUwpApps(apps);
+
   return apps;
+}
+
+function resolveUwpLogoPath(installLocation, relativeLogo) {
+  if (!installLocation || !relativeLogo) return null;
+  const normalizedRel = String(relativeLogo).replace(/\//g, "\\");
+  const candidate = path.join(installLocation, normalizedRel);
+  const dir = path.dirname(candidate);
+  const ext = path.extname(candidate);
+  const baseName = path.basename(candidate, ext);
+  const lowerBase = baseName.toLowerCase().replace(/\.scale-\d+$|\.scaled-\d+$/, "");
+
+  const pickBestVariant = () => {
+    if (!fs.existsSync(dir)) return null;
+    let files = [];
+    try {
+      files = fs.readdirSync(dir);
+    } catch {
+      return null;
+    }
+
+    const matches = files.filter((file) => {
+      const fExt = path.extname(file).toLowerCase();
+      if (fExt !== ".png" && fExt !== ".jpg" && fExt !== ".jpeg") return false;
+      const lower = file.toLowerCase();
+      if (
+        !lower.startsWith(lowerBase) ||
+        lower.includes("contrast-black") ||
+        lower.includes("contrast-white") ||
+        lower.includes("altform-lightunplated")
+      ) {
+        return false;
+      }
+      return true;
+    });
+
+    if (matches.length === 0) return null;
+
+    const scoreFile = (file) => {
+      const lower = file.toLowerCase();
+      const targetMatch = lower.match(/targetsize-(\d+)/);
+      if (targetMatch) {
+        const size = Number(targetMatch[1]);
+        const unplatedBonus = lower.includes("altform-unplated") ? 5 : 0;
+        // Prefer 256px (or largest below/closest to 256)
+        const distScore = size <= 256 ? 1000 + size : 1000 - (size - 256);
+        return distScore + unplatedBonus;
+      }
+      const scaleMatch = lower.match(/scaled?-(\d+)/);
+      if (scaleMatch) {
+        return 500 + Number(scaleMatch[1]);
+      }
+      return 100;
+    };
+
+    matches.sort((a, b) => scoreFile(b) - scoreFile(a));
+    return path.join(dir, matches[0]);
+  };
+
+  return pickBestVariant() || (fs.existsSync(candidate) ? candidate : null);
+}
+
+async function discoverWindowsUwpApps(apps) {
+  const psScript = `
+$ErrorActionPreference = 'SilentlyContinue'
+$startApps = Get-StartApps
+$pkgs = Get-AppxPackage | Where-Object { $_.InstallLocation -and -not $_.IsFramework }
+$items = foreach ($sa in $startApps) {
+  if ($sa.AppID -notmatch '!') { continue }
+  $parts = $sa.AppID -split '!', 2
+  $family = $parts[0]
+  $entryId = $parts[1]
+  $pkg = $pkgs | Where-Object { $_.PackageFamilyName -eq $family } | Select-Object -First 1
+  if (-not $pkg) { continue }
+  $manifest = Get-AppxPackageManifest $pkg
+  if (-not $manifest) { continue }
+  $appNode = @($manifest.Package.Applications.Application) | Where-Object { $_.Id -eq $entryId } | Select-Object -First 1
+  if (-not $appNode -or -not $appNode.Executable) { continue }
+  [PSCustomObject]@{
+    name = $sa.Name
+    appId = $sa.AppID
+    packageFamilyName = $family
+    executable = $appNode.Executable
+    installLocation = $pkg.InstallLocation
+    logo = $appNode.VisualElements.Square44x44Logo
+    largeLogo = $appNode.VisualElements.Square150x150Logo
+  }
+}
+@($items) | ConvertTo-Json -Depth 3 -Compress
+`;
+
+  try {
+    const { stdout } = await execFileAsync(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-Command", psScript],
+      { timeout: 10000, maxBuffer: 4 * 1024 * 1024, windowsHide: true },
+    );
+
+    const raw = (stdout || "").trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const list = Array.isArray(parsed) ? parsed : [parsed];
+
+    for (const item of list) {
+      const name = String(item?.name || "").trim();
+      const appId = String(item?.appId || "").trim();
+      const family = String(item?.packageFamilyName || "").trim();
+      const exeRel = String(item?.executable || "").trim();
+      const installLocation = String(item?.installLocation || "").trim();
+
+      if (!name || !appId || !exeRel || !installLocation) continue;
+      if (!exeRel.toLowerCase().endsWith(".exe")) continue;
+
+      const fullExe = path.join(installLocation, exeRel);
+      const category = classifyApp(name, "", "windows");
+      const lowerFamily = family.toLowerCase();
+
+      if (
+        category === "app" &&
+        (lowerFamily.startsWith("microsoftwindows.") ||
+          lowerFamily.startsWith("microsoft.windows.") ||
+          lowerFamily.startsWith("windows."))
+      ) {
+        continue;
+      }
+
+      if (isExcludedApp(name, family, fullExe)) continue;
+
+      const logoPath =
+        resolveUwpLogoPath(installLocation, item.logo) ||
+        resolveUwpLogoPath(installLocation, item.largeLogo);
+      const icon =
+        (logoPath && readImageAsDataUrl(logoPath)) ||
+        (await extractIconDataUrl(fullExe));
+
+      apps.push({
+        id: `uwp:${appId}`,
+        name,
+        executable: path.basename(exeRel),
+        path: fullExe,
+        source: "windows",
+        category,
+        icon,
+      });
+    }
+  } catch {
+    // Gracefully skip UWP discovery if PowerShell is unavailable or restricted
+  }
 }
 
 function dedupeAndSortApps(list) {

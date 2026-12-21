@@ -31,8 +31,38 @@ export function App() {
     setProfileLoading(true);
     const record = await getProfile(userId);
     setProfile(record);
+    if (record?.selected_apps && window.electronAPI?.syncSelectedApps) {
+      window.electronAPI.syncSelectedApps(record.selected_apps).catch(() => {});
+    }
     setProfileLoading(false);
   };
+
+  useEffect(() => {
+    if (!window.electronAPI?.updateSettings) return;
+    try {
+      const raw = window.localStorage.getItem("playtrace_capture_settings");
+      if (raw) {
+        const parsed = JSON.parse(raw) as Record<string, unknown>;
+        window.electronAPI
+          .updateSettings({
+            resolution: parsed.resolution === "720p" ? "720p" : "1080p",
+            fps: Number(parsed.fps) === 30 ? 30 : 60,
+            chunkMinutes: Number(parsed.chunkMinutes) === 10 ? 10 : 5,
+            maxBufferGb: Number(parsed.maxBufferGb) || 30,
+            pauseUploadsWhileGaming:
+              typeof parsed.pauseUploadsWhileGaming === "boolean"
+                ? parsed.pauseUploadsWhileGaming
+                : typeof parsed.throttleWhileGaming === "boolean"
+                  ? parsed.throttleWhileGaming
+                  : true,
+            allowSoftwareFallback: Boolean(parsed.allowSoftwareFallback),
+          })
+          .catch(() => {});
+      }
+    } catch {
+      // ignore
+    }
+  }, []);
 
   useEffect(() => {
     if (!supabase) return;
@@ -115,6 +145,11 @@ export function App() {
           profile={profile}
           onSaved={(updated) => {
             setProfile(updated);
+            if (window.electronAPI?.syncSelectedApps) {
+              window.electronAPI
+                .syncSelectedApps(updated.selected_apps ?? [])
+                .catch(() => {});
+            }
             setEditingApps(false);
             setActiveTab("home");
             setShowPreloader(true);

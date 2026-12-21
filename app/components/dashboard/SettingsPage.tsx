@@ -1,39 +1,68 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { Check, SlidersHorizontal } from "lucide-react";
+import type { CaptureSettings } from "@/vite-env";
 
 interface SettingsPageProps {
   onManageGames: () => void;
 }
 
-interface CaptureSettings {
-  resolution: "720p" | "1080p";
-  fps: 30 | 60;
-  chunkMinutes: 5 | 10;
-  maxBufferGb: number;
-  throttleWhileGaming: boolean;
-}
-
 const STORAGE_KEY = "playtrace_capture_settings";
+
+const DEFAULT_SETTINGS: CaptureSettings = {
+  resolution: "1080p",
+  fps: 60,
+  chunkMinutes: 5,
+  maxBufferGb: 30,
+  pauseUploadsWhileGaming: true,
+  allowSoftwareFallback: false,
+};
 
 function loadSettings(): CaptureSettings {
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
-    if (raw) return JSON.parse(raw) as CaptureSettings;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      return {
+        resolution: parsed.resolution === "720p" ? "720p" : "1080p",
+        fps: Number(parsed.fps) === 30 ? 30 : 60,
+        chunkMinutes: Number(parsed.chunkMinutes) === 10 ? 10 : 5,
+        maxBufferGb: Math.max(10, Math.min(200, Number(parsed.maxBufferGb) || 30)),
+        pauseUploadsWhileGaming:
+          typeof parsed.pauseUploadsWhileGaming === "boolean"
+            ? parsed.pauseUploadsWhileGaming
+            : typeof parsed.throttleWhileGaming === "boolean"
+              ? parsed.throttleWhileGaming
+              : true,
+        allowSoftwareFallback: Boolean(parsed.allowSoftwareFallback),
+      };
+    }
   } catch {
     // ignore
   }
-  return {
-    resolution: "1080p",
-    fps: 30,
-    chunkMinutes: 5,
-    maxBufferGb: 30,
-    throttleWhileGaming: true,
-  };
+  return { ...DEFAULT_SETTINGS };
 }
 
 export function SettingsPage({ onManageGames }: SettingsPageProps) {
   const [settings, setSettings] = useState<CaptureSettings>(loadSettings);
   const [savedNotice, setSavedNotice] = useState(false);
+  const [overlayEnabled, setOverlayEnabled] = useState(true);
+
+  useEffect(() => {
+    window.electronAPI?.updateSettings?.(settings).catch(() => {});
+    window.electronAPI
+      ?.getOverlayEnabled?.()
+      .then((enabled) => setOverlayEnabled(Boolean(enabled)))
+      .catch(() => {});
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const toggleOverlay = () => {
+    const next = !overlayEnabled;
+    setOverlayEnabled(next);
+    window.electronAPI?.setOverlayEnabled?.(next).catch(() => {});
+    setSavedNotice(true);
+    window.setTimeout(() => setSavedNotice(false), 1400);
+  };
 
   const update = (patch: Partial<CaptureSettings>) => {
     setSettings((prev) => {
@@ -43,11 +72,21 @@ export function SettingsPage({ onManageGames }: SettingsPageProps) {
       } catch {
         // ignore
       }
+      window.electronAPI?.updateSettings?.(next).catch(() => {});
       return next;
     });
     setSavedNotice(true);
     window.setTimeout(() => setSavedNotice(false), 1400);
   };
+
+  const estBitrateMbps =
+    settings.resolution === "720p"
+      ? settings.fps === 30
+        ? 3
+        : 4
+      : settings.fps === 30
+        ? 5
+        : 6;
 
   return (
     <div className="space-y-6">
@@ -63,7 +102,7 @@ export function SettingsPage({ onManageGames }: SettingsPageProps) {
         {savedNotice ? (
           <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-3 py-1 font-mono text-[11px] text-emerald-300">
             <Check className="size-3" />
-            Saved
+            Synced
           </span>
         ) : null}
       </div>
@@ -71,7 +110,12 @@ export function SettingsPage({ onManageGames }: SettingsPageProps) {
       <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
         {/* Video Quality */}
         <div className="rounded-2xl border border-white/[0.08] bg-[#0d0d11] p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-white">Video Encoding</h2>
+          <div className="flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-white">Video Encoding</h2>
+            <span className="font-mono text-[10.5px] text-zinc-400">
+              ~{estBitrateMbps} Mbps CBR • No audio
+            </span>
+          </div>
 
           <div>
             <p className="mb-2 text-xs text-zinc-400">Resolution</p>
@@ -132,6 +176,30 @@ export function SettingsPage({ onManageGames }: SettingsPageProps) {
               ))}
             </div>
           </div>
+
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/[0.08] bg-[#141419] p-3.5 select-none">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={settings.allowSoftwareFallback}
+              onClick={() =>
+                update({
+                  allowSoftwareFallback: !settings.allowSoftwareFallback,
+                })
+              }
+              className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition cursor-pointer ${
+                settings.allowSoftwareFallback
+                  ? "border-[#FF6A00] bg-[#FF6A00] text-white"
+                  : "border-white/25 bg-[#161619] text-transparent"
+              }`}
+            >
+              <Check className="size-3" strokeWidth={3} />
+            </button>
+            <div className="text-xs leading-snug text-zinc-300">
+              Allow software fallback (<code>libx264 -threads 2</code>). Off by
+              default to prevent game FPS drops on weak CPUs.
+            </div>
+          </label>
         </div>
 
         {/* Buffer & Network */}
@@ -158,18 +226,23 @@ export function SettingsPage({ onManageGames }: SettingsPageProps) {
               }
               className="w-full accent-[#FF6A00] cursor-pointer"
             />
+            <p className="mt-1.5 font-mono text-[10.5px] text-zinc-500">
+              Never deletes pending uploads. Also pauses below 10 GB free disk.
+            </p>
           </div>
 
           <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/[0.08] bg-[#141419] p-3.5 select-none">
             <button
               type="button"
               role="checkbox"
-              aria-checked={settings.throttleWhileGaming}
+              aria-checked={settings.pauseUploadsWhileGaming}
               onClick={() =>
-                update({ throttleWhileGaming: !settings.throttleWhileGaming })
+                update({
+                  pauseUploadsWhileGaming: !settings.pauseUploadsWhileGaming,
+                })
               }
               className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition cursor-pointer ${
-                settings.throttleWhileGaming
+                settings.pauseUploadsWhileGaming
                   ? "border-[#FF6A00] bg-[#FF6A00] text-white"
                   : "border-white/25 bg-[#161619] text-transparent"
               }`}
@@ -177,8 +250,34 @@ export function SettingsPage({ onManageGames }: SettingsPageProps) {
               <Check className="size-3" strokeWidth={3} />
             </button>
             <div className="text-xs leading-snug text-zinc-300">
-              Pause / throttle cloud uploads while a whitelisted game is running
-              to prevent ping spikes.
+              <span className="font-medium text-white">
+                Pause uploads while gaming
+              </span>{" "}
+              (recommended, prevents ping spikes while a whitelisted game is
+              focused).
+            </div>
+          </label>
+
+          <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-white/[0.08] bg-[#141419] p-3.5 select-none">
+            <button
+              type="button"
+              role="checkbox"
+              aria-checked={overlayEnabled}
+              onClick={toggleOverlay}
+              className={`mt-0.5 flex size-4 shrink-0 items-center justify-center rounded border transition cursor-pointer ${
+                overlayEnabled
+                  ? "border-[#FF6A00] bg-[#FF6A00] text-white"
+                  : "border-white/25 bg-[#161619] text-transparent"
+              }`}
+            >
+              <Check className="size-3" strokeWidth={3} />
+            </button>
+            <div className="text-xs leading-snug text-zinc-300">
+              <span className="font-medium text-white">
+                In-game edge sidebar
+              </span>{" "}
+              — slim floating handle docked to the right screen edge. Drag up or
+              down; click to pop open live FPS &amp; recording controls.
             </div>
           </label>
 

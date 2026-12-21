@@ -1,0 +1,1229 @@
+const { execFile, spawn } = require("child_process");
+const crypto = require("crypto");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { promisify } = require("util");
+const { resolveBundledFfmpeg, sha256File } = require("./ffmpegResolver.cjs");
+
+const execFileAsync = promisify(execFile);
+
+const MIN_FREE_DISK_GB = 10;
+const STALL_TIMEOUT_MS = 10000;
+const SLOW_SPEED_TIMEOUT_MS = 15000;
+const STOP_GRACE_MS = 5000;
+const MAX_RESTARTS_IN_WINDOW = 3;
+const RESTART_WINDOW_MS = 5 * 60 * 1000;
+
+const BITRATE_KBPS_MAP = {
+  "720p30": 3000,
+  "720p60": 4000,
+  "1080p30": 5000,
+  "1080p60": 6000,
+};
+
+const RESOLUTION_MAP = {
+  "720p": { width: 1280, height: 720 },
+  "1080p": { width: 1920, height: 1080 },
+};
+
+function createWin32ProcessCpuReader() {
+  if (process.platform !== "win32") return null;
+  try {
+    const koffi = require("koffi");
+    const kernel32 = koffi.load("kernel32.dll");
+    const FILETIME = koffi.struct("PT_FILETIME", {
+      dwLowDateTime: "uint32_t",
+      dwHighDateTime: "uint32_t",
+    });
+    const OpenProcess = kernel32.func(
+      "void *__stdcall OpenProcess(uint32_t access, bool inherit, uint32_t pid)",
+    );
+    const GetProcessTimes = kernel32.func(
+      "bool __stdcall GetProcessTimes(void *hProc, _Out_ PT_FILETIME *creation, _Out_ PT_FILETIME *exit, _Out_ PT_FILETIME *kernel, _Out_ PT_FILETIME *user)",
+    );
+    const CloseHandle = kernel32.func("bool __stdcall CloseHandle(void *h)");
+    const PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+
+    const ftToMs = (ft) => {
+      const val = (BigInt(ft.dwHighDateTime) << 32n) | BigInt(ft.dwLowDateTime);
+      return Number(val / 10000n);
+    };
+
+    return (pid) => {
+      if (!pid) return null;
+      const hProc = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+      if (!hProc) return null;
+      try {
+        const creation = {};
+        const exit = {};
+        const kernel = {};
+        const user = {};
+        if (!GetProcessTimes(hProc, creation, exit, kernel, user)) return null;
+        return ftToMs(kernel) + ftToMs(user);
+      } finally {
+        CloseHandle(hProc);
+      }
+    };
+  } catch {
+    return null;
+  }
+}
+
+const win32ReadProcessCpuMs = createWin32ProcessCpuReader();
+
+const DEFAULT_SETTINGS = {
+  resolution: "1080p",
+  fps: 60,
+  chunkMinutes: 5,
+  maxBufferGb: 30,
+  pauseUploadsWhileGaming: true,
+  allowSoftwareFallback: false,
+};
+
+function slugifyGameName(name) {
+  const slug = String(name || "game")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "game";
+}
+
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function getDateStamp(date = new Date()) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())}`;
+}
+
+function getTimeStamp(date = new Date()) {
+  return `${pad2(date.getHours())}${pad2(date.getMinutes())}${pad2(date.getSeconds())}`;
+}
+
+function getBitrateKbps(resolution, fps) {
+  return BITRATE_KBPS_MAP[`${resolution}${fps}`] || 6000;
+}
+
+function buildFilterAndEncoderArgs({
+  encoder,
+  captureMode,
+  hwnd,
+  monitorIdx = 0,
+  width,
+  height,
+  fps,
+  bitrateKbps,
+}) {
+  const keyint = fps * 2;
+  const maxrateKbps = bitrateKbps;
+  const bufsizeKbps = bitrateKbps * 2;
+
+  let sourceFilter;
+  if (captureMode === "ddagrab") {
+    sourceFilter = `ddagrab=output_idx=${monitorIdx}:framerate=${fps}:draw_mouse=1`;
+  } else {
+    const target = hwnd
+      ? `hwnd=${hwnd}`
+      : `monitor_idx=${monitorIdx}`;
+    sourceFilter = `gfxcapture=${target}:max_framerate=${fps}:width=${width}:height=${height}:resize_mode=scale_aspect:display_border=false`;
+  }
+
+  let filterChain;
+  let encoderArgs;
+
+  switch (encoder) {
+    case "h264_nvenc":
+      filterChain = `${sourceFilter},fps=${fps}[v]`;
+      encoderArgs = [
+        "-c:v",
+        "h264_nvenc",
+        "-preset",
+        "p4",
+        "-b:v",
+        `${bitrateKbps}k`,
+        "-maxrate",
+        `${maxrateKbps}k`,
+        "-bufsize",
+        `${bufsizeKbps}k`,
+        "-g",
+        String(keyint),
+      ];
+      break;
+    case "h264_amf":
+      filterChain = `${sourceFilter},fps=${fps}[v]`;
+      encoderArgs = [
+        "-c:v",
+        "h264_amf",
+        "-quality",
+        "balanced",
+        "-usage",
+        "transcoding",
+        "-rc",
+        "cbr",
+        "-b:v",
+        `${bitrateKbps}k`,
+        "-maxrate",
+        `${maxrateKbps}k`,
+        "-bufsize",
+        `${bufsizeKbps}k`,
+        "-g",
+        String(keyint),
+      ];
+      break;
+    case "h264_qsv":
+      // Phase 0 verified on Intel UHD Graphics: d3d11 -> hwmap=derive_device=qsv,format=qsv
+      filterChain = `${sourceFilter},fps=${fps},hwmap=derive_device=qsv,format=qsv[v]`;
+      encoderArgs = [
+        "-c:v",
+        "h264_qsv",
+        "-b:v",
+        `${bitrateKbps}k`,
+        "-maxrate",
+        `${maxrateKbps}k`,
+        "-bufsize",
+        `${bufsizeKbps}k`,
+        "-g",
+        String(keyint),
+      ];
+      break;
+    case "libx264":
+      filterChain = `${sourceFilter},hwdownload,format=bgra,format=yuv420p,fps=${fps}[v]`;
+      encoderArgs = [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-threads",
+        "2",
+        "-b:v",
+        `${bitrateKbps}k`,
+        "-maxrate",
+        `${maxrateKbps}k`,
+        "-bufsize",
+        `${bufsizeKbps}k`,
+        "-g",
+        String(keyint),
+      ];
+      break;
+    default:
+      throw new Error(`Unsupported encoder: ${encoder}`);
+  }
+
+  return { filterChain, encoderArgs };
+}
+
+class PlayTraceRecorder {
+  constructor({ userDataDir, getBufferRoot, onStatusChange }) {
+    this.userDataDir = userDataDir;
+    this.getBufferRoot = getBufferRoot;
+    this.onStatusChange = onStatusChange;
+
+    this.settings = { ...DEFAULT_SETTINGS };
+    this.encoderCachePath = path.join(userDataDir, "encoder_cache.json");
+    this.probeResult = null;
+    this.ffmpegInfo = null;
+
+    this.state = "idle"; // idle | probing | recording | stopping | error
+    this.activeSession = null;
+    this.proc = null;
+    this.exitPromise = null;
+    this.segmentBuffer = "";
+    this.stderrBuffer = "";
+    this.lastError = null;
+    this.alert = null;
+    this.lowerProfileHint = false;
+    this.restartTimestamps = [];
+    this.stoppingManual = false;
+    this.activeFilePath = null;
+    this.activeFileSize = 0;
+    this.lastGrowthAt = 0;
+    this.slowSpeedSince = null;
+    this.currentSpeed = null;
+    this.liveFps = 0;
+    this.elapsedSec = 0;
+    this.healthTimer = null;
+    this.cpuTimer = null;
+    this.lastSysCpu = null;
+    this.lastProcCpu = null;
+    this.systemCpuPct = 0;
+    this.recorderCpuPct = 0;
+    this.cpuSamples = [];
+
+    this.loadEncoderCache();
+    this.startCpuSampler();
+  }
+
+  updateSettings(patch) {
+    const next = { ...this.settings, ...patch };
+    next.resolution = next.resolution === "720p" ? "720p" : "1080p";
+    next.fps = Number(next.fps) === 30 ? 30 : 60;
+    next.chunkMinutes = Number(next.chunkMinutes) === 10 ? 10 : 5;
+    next.maxBufferGb = Math.max(10, Math.min(200, Number(next.maxBufferGb) || 30));
+    next.pauseUploadsWhileGaming =
+      typeof next.pauseUploadsWhileGaming === "boolean"
+        ? next.pauseUploadsWhileGaming
+        : true;
+    next.allowSoftwareFallback = Boolean(next.allowSoftwareFallback);
+    this.settings = next;
+    this.emitStatus();
+    return this.settings;
+  }
+
+  loadEncoderCache() {
+    try {
+      if (!fs.existsSync(this.encoderCachePath)) return;
+      const raw = JSON.parse(fs.readFileSync(this.encoderCachePath, "utf8"));
+      if (raw && raw.encoder) {
+        this.probeResult = raw;
+      }
+    } catch {
+      // ignore corrupt cache
+    }
+  }
+
+  saveEncoderCache(result) {
+    this.probeResult = result;
+    try {
+      fs.writeFileSync(
+        this.encoderCachePath,
+        JSON.stringify(result, null, 2),
+        "utf8",
+      );
+    } catch {
+      // ignore
+    }
+  }
+
+  getFfmpeg() {
+    if (!this.ffmpegInfo || !this.ffmpegInfo.ok) {
+      this.ffmpegInfo = resolveBundledFfmpeg();
+    }
+    return this.ffmpegInfo;
+  }
+
+  async getDriverFingerprint() {
+    if (process.platform !== "win32") return process.platform;
+    try {
+      const { stdout } = await execFileAsync(
+        "powershell.exe",
+        [
+          "-NoProfile",
+          "-NonInteractive",
+          "-Command",
+          "Get-CimInstance Win32_VideoController | ForEach-Object { \"$($_.Name)|$($_.DriverVersion)\" } | Out-String",
+        ],
+        { timeout: 4000, windowsHide: true },
+      );
+      return stdout.trim() || "unknown-gpu";
+    } catch {
+      return "unknown-gpu";
+    }
+  }
+
+  async probeEncoders({ force = false } = {}) {
+    if (process.platform !== "win32") {
+      return {
+        ok: false,
+        encoder: null,
+        error: "Windows gfxcapture probing is only available on Windows.",
+      };
+    }
+
+    const ff = this.getFfmpeg();
+    if (!ff.ok) {
+      this.lastError = ff.error;
+      this.emitStatus();
+      return { ok: false, encoder: null, error: ff.error };
+    }
+
+    const gpuFingerprint = await this.getDriverFingerprint();
+    if (
+      !force &&
+      this.probeResult &&
+      this.probeResult.ffmpegSha256 === ff.ffmpegSha256 &&
+      this.probeResult.gpuFingerprint === gpuFingerprint &&
+      this.probeResult.encoder &&
+      (this.probeResult.encoder !== "libx264" || this.settings.allowSoftwareFallback)
+    ) {
+      return this.probeResult;
+    }
+
+    this.state = this.proc ? this.state : "probing";
+    this.emitStatus();
+
+    const candidates = ["h264_nvenc", "h264_amf", "h264_qsv"];
+    if (this.settings.allowSoftwareFallback) {
+      candidates.push("libx264");
+    }
+
+    const attempts = [];
+    for (const encoder of candidates) {
+      const ok = await this.runEncoderProbe(ff.ffmpegPath, encoder);
+      attempts.push({ encoder, ok });
+      if (ok) {
+        const result = {
+          ok: true,
+          encoder,
+          captureMode: "gfxcapture",
+          ffmpegVersion: ff.version,
+          ffmpegSha256: ff.ffmpegSha256,
+          gpuFingerprint,
+          probedAt: new Date().toISOString(),
+          attempts,
+        };
+        this.saveEncoderCache(result);
+        this.lastError = null;
+        if (this.state === "probing") this.state = "idle";
+        this.emitStatus();
+        return result;
+      }
+    }
+
+    const error = this.settings.allowSoftwareFallback
+      ? "No working encoder found (tried NVENC, AMF, QSV, libx264)."
+      : "No hardware GPU encoder passed probe (NVENC/AMF/QSV). Enable software fallback in Settings if needed.";
+    this.lastError = error;
+    if (this.state === "probing") this.state = "idle";
+    this.emitStatus();
+    return {
+      ok: false,
+      encoder: null,
+      error,
+      gpuFingerprint,
+      attempts,
+    };
+  }
+
+  runEncoderProbe(ffmpegPath, encoder) {
+    return new Promise((resolve) => {
+      const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
+        encoder,
+        captureMode: "gfxcapture",
+        hwnd: null,
+        monitorIdx: 0,
+        width: 1280,
+        height: 720,
+        fps: 30,
+        bitrateKbps: 3000,
+      });
+
+      const args = [
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-t",
+        "2",
+        "-filter_complex",
+        filterChain,
+        "-map",
+        "[v]",
+        ...encoderArgs,
+        "-f",
+        "null",
+        "-",
+      ];
+
+      let settled = false;
+      const done = (ok) => {
+        if (settled) return;
+        settled = true;
+        resolve(ok);
+      };
+
+      try {
+        const child = spawn(ffmpegPath, args, {
+          windowsHide: true,
+          stdio: ["ignore", "ignore", "pipe"],
+        });
+        const timer = setTimeout(() => {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          done(false);
+        }, 8000);
+
+        child.on("error", () => {
+          clearTimeout(timer);
+          done(false);
+        });
+        child.on("exit", (code) => {
+          clearTimeout(timer);
+          done(code === 0);
+        });
+      } catch {
+        done(false);
+      }
+    });
+  }
+
+  getDiskStats() {
+    const root = this.getBufferRoot();
+    let freeGb = null;
+    try {
+      const stat = fs.statfsSync(root);
+      const blockSize = stat.bsize || 4096;
+      freeGb = Number(((stat.bavail * blockSize) / 1024 ** 3).toFixed(2));
+    } catch {
+      // ignore
+    }
+
+    const folderSize = (sub) => {
+      const dir = path.join(root, sub);
+      if (!fs.existsSync(dir)) return 0;
+      let total = 0;
+      for (const name of fs.readdirSync(dir)) {
+        try {
+          const st = fs.statSync(path.join(dir, name));
+          if (st.isFile()) total += st.size;
+        } catch {
+          // ignore
+        }
+      }
+      return total;
+    };
+
+    const recordingBytes = folderSize("recording");
+    const pendingUploadBytes = folderSize("pending_upload");
+    const uploadedBytes = folderSize("uploaded");
+    const totalBufferBytes = recordingBytes + pendingUploadBytes + uploadedBytes;
+
+    return {
+      root,
+      freeGb,
+      recordingBytes,
+      pendingUploadBytes,
+      uploadedBytes,
+      totalBufferBytes,
+    };
+  }
+
+  enforceBufferCap() {
+    const stats = this.getDiskStats();
+    if (stats.freeGb != null && stats.freeGb < MIN_FREE_DISK_GB) {
+      this.alert = `Low disk space (${stats.freeGb} GB free < ${MIN_FREE_DISK_GB} GB limit). Recording stopped.`;
+      return { ok: false, reason: this.alert, stats };
+    }
+
+    const capBytes = this.settings.maxBufferGb * 1024 ** 3;
+    if (stats.totalBufferBytes < capBytes) {
+      return { ok: true, stats };
+    }
+
+    // Delete ONLY uploaded clips oldest-first; never delete pending_upload!
+    const uploadedDir = path.join(stats.root, "uploaded");
+    const uploadedFiles = fs.existsSync(uploadedDir)
+      ? fs
+          .readdirSync(uploadedDir)
+          .filter((f) => /\.(mp4|mkv|webm)$/i.test(f))
+          .map((f) => {
+            const full = path.join(uploadedDir, f);
+            const st = fs.statSync(full);
+            return { name: f, full, mtime: st.mtimeMs, size: st.size };
+          })
+          .sort((a, b) => a.mtime - b.mtime)
+      : [];
+
+    let totalBytes = stats.totalBufferBytes;
+    for (const file of uploadedFiles) {
+      if (totalBytes < capBytes) break;
+      try {
+        fs.unlinkSync(file.full);
+        const sidecar = file.full.replace(/\.(mp4|mkv|webm)$/i, ".json");
+        if (fs.existsSync(sidecar)) fs.unlinkSync(sidecar);
+        totalBytes -= file.size;
+      } catch {
+        // ignore
+      }
+    }
+
+    if (totalBytes >= capBytes) {
+      this.alert = `Buffer cap reached (${this.settings.maxBufferGb} GB) with no uploaded clips left to prune. Recording stopped.`;
+      return { ok: false, reason: this.alert, stats: this.getDiskStats() };
+    }
+
+    return { ok: true, stats: this.getDiskStats() };
+  }
+
+  async ffprobeDurationSec(filePath) {
+    const ff = this.getFfmpeg();
+    if (!ff.ok || !fs.existsSync(filePath)) return null;
+    try {
+      const { stdout } = await execFileAsync(
+        ff.ffprobePath,
+        [
+          "-v",
+          "error",
+          "-select_streams",
+          "v:0",
+          "-show_entries",
+          "stream=codec_name:format=duration",
+          "-of",
+          "json",
+          filePath,
+        ],
+        { timeout: 6000, windowsHide: true },
+      );
+      const parsed = JSON.parse(stdout || "{}");
+      if (!parsed.streams || parsed.streams.length === 0) return null;
+      const dur = Number(parsed?.format?.duration);
+      return Number.isFinite(dur) && dur > 0 ? Number(dur.toFixed(2)) : null;
+    } catch {
+      return null;
+    }
+  }
+
+  async recoverLeftoverChunks() {
+    const root = this.getBufferRoot();
+    const recDir = path.join(root, "recording");
+    if (!fs.existsSync(recDir)) return 0;
+
+    const files = fs
+      .readdirSync(recDir)
+      .filter((f) => /\.(mp4|mkv|webm)$/i.test(f));
+    let recovered = 0;
+
+    for (const fileName of files) {
+      const src = path.join(recDir, fileName);
+      const dur = await this.ffprobeDurationSec(src);
+      if (!dur || dur <= 0) continue;
+
+      const meta = this.parseMetaFromFilename(fileName);
+      await this.finalizeChunk(fileName, {
+        gameName: meta.gameName,
+        gameId: "",
+        sessionId: "recovered",
+        consentId: "recovered",
+        startedAt: new Date().toISOString(),
+        encoderUsed: this.probeResult?.encoder || "unknown",
+        fps: this.settings.fps,
+        resolution: this.settings.resolution,
+        bitrateKbps: getBitrateKbps(this.settings.resolution, this.settings.fps),
+        avgCpuPct: 0,
+        recovered: true,
+        preProbedDuration: dur,
+      });
+      recovered += 1;
+    }
+
+    return recovered;
+  }
+
+  parseMetaFromFilename(fileName) {
+    const parts = fileName.replace(/\.(mp4|mkv|webm)$/i, "").split("_");
+    if (parts.length >= 2 && /^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
+      return { gameName: parts[1].replace(/-/g, " ") };
+    }
+    return { gameName: "Recorded Game" };
+  }
+
+  async finalizeChunk(fileName, sessionMeta) {
+    const root = this.getBufferRoot();
+    const src = path.join(root, "recording", fileName);
+    const dst = path.join(root, "pending_upload", fileName);
+    if (!fs.existsSync(src)) return;
+
+    const durationSec =
+      sessionMeta.preProbedDuration ?? (await this.ffprobeDurationSec(src));
+    if (!durationSec || durationSec <= 0) {
+      return;
+    }
+
+    // Move closed chunk into pending_upload/ BEFORE writing JSON (uploader only takes clips with JSON)
+    fs.renameSync(src, dst);
+
+    const hash = sha256File(dst);
+    const avgCpuPct =
+      typeof sessionMeta.avgCpuPct === "number"
+        ? sessionMeta.avgCpuPct
+        : this.computeAvgCpuPct();
+
+    const jsonPath = dst.replace(/\.(mp4|mkv|webm)$/i, ".json");
+    const sidecar = {
+      gameName: sessionMeta.gameName,
+      gameId: sessionMeta.gameId || "",
+      sessionId: sessionMeta.sessionId,
+      consentId: sessionMeta.consentId,
+      startedAt: sessionMeta.startedAt,
+      durationSec,
+      encoderUsed: sessionMeta.encoderUsed,
+      fps: sessionMeta.fps,
+      resolution: sessionMeta.resolution,
+      bitrateKbps: sessionMeta.bitrateKbps,
+      avgCpuPct,
+      sha256: hash,
+      ...(sessionMeta.recovered ? { recovered: true } : {}),
+    };
+
+    fs.writeFileSync(jsonPath, JSON.stringify(sidecar, null, 2), "utf8");
+    this.emitStatus();
+  }
+
+  computeAvgCpuPct() {
+    if (this.cpuSamples.length === 0) return 0;
+    const sum = this.cpuSamples.reduce((a, b) => a + b, 0);
+    return Number((sum / this.cpuSamples.length).toFixed(2));
+  }
+
+  startCpuSampler() {
+    if (this.cpuTimer) return;
+    this.lastSysCpu = this.snapshotSysCpu();
+    this.cpuTimer = setInterval(() => {
+      const nextSys = this.snapshotSysCpu();
+      if (this.lastSysCpu && nextSys.total > this.lastSysCpu.total) {
+        const totalDelta = nextSys.total - this.lastSysCpu.total;
+        const idleDelta = nextSys.idle - this.lastSysCpu.idle;
+        this.systemCpuPct = Number(
+          Math.max(0, Math.min(100, ((totalDelta - idleDelta) / totalDelta) * 100)).toFixed(1),
+        );
+      }
+      this.lastSysCpu = nextSys;
+
+      if (this.proc && this.proc.pid) {
+        const cores = Math.max(1, os.cpus().length);
+        let pct = 0;
+        if (win32ReadProcessCpuMs) {
+          const totalMs = win32ReadProcessCpuMs(this.proc.pid);
+          const nowTs = Date.now();
+          if (totalMs != null) {
+            if (
+              this.lastProcCpu &&
+              this.lastProcCpu.pid === this.proc.pid &&
+              nowTs > this.lastProcCpu.ts
+            ) {
+              const deltaCpuMs = Math.max(0, totalMs - this.lastProcCpu.totalMs);
+              const deltaWallMs = nowTs - this.lastProcCpu.ts;
+              pct = (deltaCpuMs / (deltaWallMs * cores)) * 100;
+            }
+            this.lastProcCpu = { pid: this.proc.pid, totalMs, ts: nowTs };
+          }
+        }
+        this.recorderCpuPct = Number(Math.max(0, Math.min(100, pct)).toFixed(2));
+        this.cpuSamples.push(this.recorderCpuPct);
+        if (this.cpuSamples.length > 300) this.cpuSamples.shift();
+      } else {
+        this.lastProcCpu = null;
+        this.recorderCpuPct = 0;
+      }
+    }, 2000);
+  }
+
+  snapshotSysCpu() {
+    const cpus = os.cpus();
+    let idle = 0;
+    let total = 0;
+    for (const c of cpus) {
+      for (const t of Object.values(c.times)) total += t;
+      idle += c.times.idle;
+    }
+    return { idle, total };
+  }
+
+  async startRecording({
+    app,
+    hwnd = null,
+    monitorIdx = 0,
+    consentId,
+    isManualTest = false,
+    captureMode = "gfxcapture",
+  }) {
+    if (this.proc) {
+      return { ok: false, error: "Recording is already running." };
+    }
+
+    if (!consentId) {
+      this.alert = "Player consent required before recording can start.";
+      this.emitStatus();
+      return { ok: false, error: this.alert };
+    }
+
+    const capCheck = this.enforceBufferCap();
+    if (!capCheck.ok) {
+      this.emitStatus();
+      return { ok: false, error: capCheck.reason };
+    }
+
+    const ff = this.getFfmpeg();
+    if (!ff.ok) {
+      this.lastError = ff.error;
+      this.state = "error";
+      this.emitStatus();
+      return { ok: false, error: ff.error };
+    }
+
+    const probe = await this.probeEncoders();
+    if (!probe.ok || !probe.encoder) {
+      this.lastError = probe.error || "No encoder available.";
+      this.state = "error";
+      this.emitStatus();
+      return { ok: false, error: this.lastError };
+    }
+
+    const now = new Date();
+    const gameName = app?.name || "Desktop Test";
+    const gameId = app?.id || "manual:test";
+    const slug = slugifyGameName(gameName);
+    const dateStamp = getDateStamp(now);
+    const timeStamp = getTimeStamp(now);
+    const sessionId = crypto.randomUUID();
+    const resolution = this.settings.resolution;
+    const fps = this.settings.fps;
+    const { width, height } = RESOLUTION_MAP[resolution] || RESOLUTION_MAP["1080p"];
+    const bitrateKbps = getBitrateKbps(resolution, fps);
+    const segmentSec = this.settings.chunkMinutes * 60;
+
+    const root = this.getBufferRoot();
+    const recDir = path.join(root, "recording");
+    const outputPattern = path.join(
+      recDir,
+      `${dateStamp}_${slug}_${timeStamp}_chunk_%03d.mp4`,
+    );
+
+    const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
+      encoder: probe.encoder,
+      captureMode,
+      hwnd,
+      monitorIdx,
+      width,
+      height,
+      fps,
+      bitrateKbps,
+    });
+
+    const args = [
+      "-hide_banner",
+      "-loglevel",
+      "warning",
+      "-progress",
+      "pipe:2",
+      "-filter_complex",
+      filterChain,
+      "-map",
+      "[v]",
+      ...encoderArgs,
+      "-f",
+      "segment",
+      "-segment_time",
+      String(segmentSec),
+      "-reset_timestamps",
+      "1",
+      "-segment_start_number",
+      "1",
+      "-segment_format_options",
+      "movflags=+frag_keyframe+empty_moov+default_base_moof",
+      "-segment_list",
+      "pipe:1",
+      "-segment_list_type",
+      "flat",
+      outputPattern,
+    ];
+
+    this.stoppingManual = false;
+    this.lastError = null;
+    this.alert = null;
+    this.segmentBuffer = "";
+    this.stderrBuffer = "";
+    this.slowSpeedSince = null;
+    this.currentSpeed = null;
+    this.liveFps = 0;
+    this.elapsedSec = 0;
+    this.cpuSamples = [];
+    this.activeFilePath = path.join(
+      recDir,
+      `${dateStamp}_${slug}_${timeStamp}_chunk_001.mp4`,
+    );
+    this.activeFileSize = 0;
+    this.lastGrowthAt = Date.now();
+
+    const session = {
+      sessionId,
+      consentId,
+      gameName,
+      gameId,
+      app,
+      hwnd,
+      monitorIdx,
+      captureMode,
+      isManualTest,
+      startedAt: now.toISOString(),
+      encoderUsed: probe.encoder,
+      fps,
+      resolution,
+      bitrateKbps,
+      dateStamp,
+      slug,
+      timeStamp,
+      closedFiles: new Set(),
+      finalizePromises: [],
+    };
+
+    try {
+      const child = spawn(ff.ffmpegPath, args, {
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+
+      this.proc = child;
+      this.activeSession = session;
+      this.state = "recording";
+
+      // Set FFmpeg to below-normal priority
+      try {
+        os.setPriority(child.pid, os.constants.priority.PRIORITY_BELOW_NORMAL);
+      } catch {
+        // ignore if OS restricts priority adjustment
+      }
+
+      child.stdout.on("data", (chunk) => {
+        this.segmentBuffer += chunk.toString("utf8");
+        const lines = this.segmentBuffer.split(/\r?\n/);
+        this.segmentBuffer = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          const fileName = path.basename(trimmed);
+          if (session.closedFiles.has(fileName)) continue;
+          session.closedFiles.add(fileName);
+          const p = this.finalizeChunk(fileName, session).catch((err) => {
+            this.lastError = `Finalize failed: ${err.message}`;
+            this.emitStatus();
+          });
+          session.finalizePromises.push(p);
+        }
+      });
+
+      child.stderr.on("data", (chunk) => {
+        this.stderrBuffer += chunk.toString("utf8");
+        const lines = this.stderrBuffer.split(/\r?\n/);
+        this.stderrBuffer = lines.pop() || "";
+        for (const line of lines) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          if (trimmed.startsWith("fps=")) {
+            const fpsVal = parseFloat(trimmed.replace("fps=", ""));
+            if (Number.isFinite(fpsVal) && fpsVal >= 0) {
+              this.liveFps = Number(fpsVal.toFixed(1));
+            }
+          } else if (trimmed.startsWith("out_time_us=")) {
+            const usVal = parseInt(trimmed.replace("out_time_us=", ""), 10);
+            if (Number.isFinite(usVal) && usVal >= 0) {
+              this.elapsedSec = Math.floor(usVal / 1_000_000);
+            }
+          } else if (trimmed.startsWith("speed=")) {
+            const val = parseFloat(trimmed.replace("speed=", "").replace("x", ""));
+            if (Number.isFinite(val)) {
+              this.currentSpeed = val;
+              if (val < 1.0) {
+                if (!this.slowSpeedSince) this.slowSpeedSince = Date.now();
+                else if (Date.now() - this.slowSpeedSince >= SLOW_SPEED_TIMEOUT_MS) {
+                  this.lowerProfileHint = true;
+                  this.alert = `Encoding speed stayed below 1.0x (${val.toFixed(2)}x). Consider lowering resolution/FPS next session.`;
+                  this.emitStatus();
+                }
+              } else {
+                this.slowSpeedSince = null;
+              }
+            }
+          } else if (
+            !trimmed.includes("=") &&
+            (trimmed.toLowerCase().includes("error") ||
+              trimmed.toLowerCase().includes("failed"))
+          ) {
+            this.lastError = trimmed.slice(0, 220);
+          }
+        }
+      });
+
+      this.startHealthCheck(session);
+
+      child.on("error", (err) => {
+        this.lastError = `FFmpeg spawn error: ${err.message}`;
+        this.exitPromise = this.handleProcessExit(session, -1);
+      });
+
+      child.on("exit", (code) => {
+        this.exitPromise = this.handleProcessExit(session, code);
+      });
+
+      this.emitStatus();
+      return { ok: true, session };
+    } catch (err) {
+      this.proc = null;
+      this.activeSession = null;
+      this.state = "error";
+      this.lastError = err.message;
+      this.emitStatus();
+      return { ok: false, error: err.message };
+    }
+  }
+
+  startHealthCheck(session) {
+    this.stopHealthCheck();
+    this.healthTimer = setInterval(() => {
+      if (!this.proc || !this.activeSession) return;
+      const root = this.getBufferRoot();
+      const recDir = path.join(root, "recording");
+
+      // Find newest chunk for this session
+      try {
+        const prefix = `${session.dateStamp}_${session.slug}_${session.timeStamp}_chunk_`;
+        const files = fs
+          .readdirSync(recDir)
+          .filter((f) => f.startsWith(prefix) && f.endsWith(".mp4"))
+          .sort();
+        const newest = files[files.length - 1];
+        if (newest) {
+          const full = path.join(recDir, newest);
+          const sz = fs.statSync(full).size;
+          if (full !== this.activeFilePath || sz > this.activeFileSize) {
+            this.activeFilePath = full;
+            this.activeFileSize = sz;
+            this.lastGrowthAt = Date.now();
+          }
+        }
+      } catch {
+        // ignore
+      }
+
+      if (Date.now() - this.lastGrowthAt >= STALL_TIMEOUT_MS) {
+        this.lastError = "Recording stalled (no file growth for 10s). Restarting...";
+        this.emitStatus();
+        this.forceRestartCurrentSession();
+      }
+    }, 2000);
+  }
+
+  stopHealthCheck() {
+    if (this.healthTimer) {
+      clearInterval(this.healthTimer);
+      this.healthTimer = null;
+    }
+  }
+
+  async forceRestartCurrentSession() {
+    const session = this.activeSession;
+    if (!session) return;
+    await this.stopRecording({ isInternalRestart: true });
+    this.scheduleRestartIfAllowed(session);
+  }
+
+  async handleProcessExit(session, code) {
+    this.stopHealthCheck();
+    const wasManual = this.stoppingManual;
+    this.proc = null;
+
+    // Finalize any remaining buffered segment_list entry + leftover chunk files
+    try {
+      const trailing = (this.segmentBuffer || "").trim();
+      this.segmentBuffer = "";
+      if (trailing) {
+        const trailingName = path.basename(trailing);
+        if (!session.closedFiles.has(trailingName)) {
+          session.closedFiles.add(trailingName);
+          session.finalizePromises.push(
+            this.finalizeChunk(trailingName, session).catch((err) => {
+              this.lastError = `Finalize failed: ${err.message}`;
+            }),
+          );
+        }
+      }
+
+      const root = this.getBufferRoot();
+      const recDir = path.join(root, "recording");
+      const prefix = `${session.dateStamp}_${session.slug}_${session.timeStamp}_chunk_`;
+      if (fs.existsSync(recDir)) {
+        const leftovers = fs
+          .readdirSync(recDir)
+          .filter((f) => f.startsWith(prefix) && f.endsWith(".mp4"))
+          .sort();
+        for (const fileName of leftovers) {
+          if (session.closedFiles.has(fileName)) continue;
+          session.closedFiles.add(fileName);
+          session.finalizePromises.push(
+            this.finalizeChunk(fileName, session).catch((err) => {
+              this.lastError = `Finalize failed: ${err.message}`;
+            }),
+          );
+        }
+      }
+
+      if (session.finalizePromises?.length) {
+        await Promise.allSettled(session.finalizePromises);
+      }
+    } catch (err) {
+      this.lastError = `Chunk finalization error: ${err.message}`;
+    }
+
+    if (wasManual) {
+      this.activeSession = null;
+      this.state = "idle";
+      this.currentSpeed = null;
+      this.liveFps = 0;
+      this.elapsedSec = 0;
+      this.emitStatus();
+      return;
+    }
+
+    if (code !== 0) {
+      this.lastError =
+        this.lastError || `FFmpeg exited unexpectedly (code ${code}).`;
+      this.scheduleRestartIfAllowed(session);
+    } else {
+      this.activeSession = null;
+      this.state = "idle";
+      this.emitStatus();
+    }
+  }
+
+  scheduleRestartIfAllowed(session) {
+    if (this.stoppingManual || session.isManualTest) {
+      this.activeSession = null;
+      this.state = "error";
+      this.emitStatus();
+      return;
+    }
+
+    const now = Date.now();
+    this.restartTimestamps = this.restartTimestamps.filter(
+      (t) => now - t < RESTART_WINDOW_MS,
+    );
+    this.restartTimestamps.push(now);
+
+    if (this.restartTimestamps.length > MAX_RESTARTS_IN_WINDOW) {
+      this.activeSession = null;
+      this.state = "error";
+      this.alert =
+        "Recording stopped after 3 unexpected failures in 5 minutes.";
+      this.emitStatus();
+      return;
+    }
+
+    // Re-probe on next start after failure
+    this.activeSession = null;
+    this.state = "idle";
+    this.emitStatus();
+    setTimeout(() => {
+      if (this.stoppingManual || this.proc) return;
+      this.probeEncoders({ force: true }).then(() => {
+        this.startRecording({
+          app: session.app,
+          hwnd: session.hwnd,
+          monitorIdx: session.monitorIdx,
+          consentId: session.consentId,
+          captureMode: session.captureMode,
+        });
+      });
+    }, 1500);
+  }
+
+  async stopRecording({ isInternalRestart = false } = {}) {
+    if (!this.proc) {
+      this.state = "idle";
+      this.activeSession = null;
+      this.emitStatus();
+      return { ok: true };
+    }
+
+    if (!isInternalRestart) {
+      this.stoppingManual = true;
+    }
+    this.stopHealthCheck();
+    this.state = "stopping";
+    this.emitStatus();
+
+    const child = this.proc;
+    await new Promise((resolve) => {
+      let resolved = false;
+      const finish = () => {
+        if (resolved) return;
+        resolved = true;
+        resolve();
+      };
+
+      child.once("exit", finish);
+
+      try {
+        if (child.stdin && !child.stdin.destroyed) {
+          child.stdin.write("q\n");
+          child.stdin.end();
+        }
+      } catch {
+        // ignore
+      }
+
+      setTimeout(() => {
+        if (!resolved) {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          finish();
+        }
+      }, STOP_GRACE_MS);
+    });
+
+    // Wait for handleProcessExit() to finish moving chunks and writing JSON sidecars
+    if (this.exitPromise) {
+      await this.exitPromise;
+      this.exitPromise = null;
+    }
+
+    return { ok: true };
+  }
+
+  getStatus() {
+    const ff = this.getFfmpeg();
+    const disk = this.getDiskStats();
+    return {
+      state: this.state,
+      ffmpegOk: ff.ok,
+      ffmpegVersion: ff.version,
+      ffmpegError: ff.ok ? null : ff.error,
+      encoder: this.probeResult?.encoder || null,
+      captureMode: this.activeSession?.captureMode || "gfxcapture",
+      activeGame: this.activeSession
+        ? {
+            name: this.activeSession.gameName,
+            id: this.activeSession.gameId,
+            sessionId: this.activeSession.sessionId,
+            consentId: this.activeSession.consentId,
+            startedAt: this.activeSession.startedAt,
+            isManualTest: Boolean(this.activeSession.isManualTest),
+          }
+        : null,
+      systemCpuPct: this.systemCpuPct,
+      recorderCpuPct: this.recorderCpuPct,
+      encodingSpeed: this.currentSpeed,
+      liveFps: this.liveFps,
+      elapsedSec: this.elapsedSec,
+      lowerProfileHint: this.lowerProfileHint,
+      pendingUploadBytes: disk.pendingUploadBytes,
+      totalBufferBytes: disk.totalBufferBytes,
+      freeDiskGb: disk.freeGb,
+      settings: this.settings,
+      lastError: this.lastError,
+      alert: this.alert,
+    };
+  }
+
+  emitStatus() {
+    this.onStatusChange?.(this.getStatus());
+  }
+
+  destroy() {
+    this.stopHealthCheck();
+    if (this.cpuTimer) {
+      clearInterval(this.cpuTimer);
+      this.cpuTimer = null;
+    }
+  }
+}
+
+module.exports = {
+  PlayTraceRecorder,
+  DEFAULT_SETTINGS,
+  MIN_FREE_DISK_GB,
+};

@@ -15,4 +15,12 @@
     -moz-osx-font-smoothing: grayscale;
     user-select: none;
   }
+
+  html.overlay-window,
+  body.overlay-window,
+  body.overlay-window #root {
+    background: transparent !important;
+    background-color: transparent !important;
+    overflow: hidden;
+  }
 }

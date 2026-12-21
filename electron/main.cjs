@@ -1,4 +1,15 @@
-const { app, BrowserWindow, ipcMain, session, shell } = require("electron");
+const {
+  app,
+  BrowserWindow,
+  Menu,
+  Tray,
+  ipcMain,
+  nativeImage,
+  protocol,
+  screen,
+  session,
+  shell,
+} = require("electron");
 const { execSync } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
@@ -10,9 +21,46 @@ const {
   pickCustomApp,
   resolveAppIcons,
 } = require("./appsDiscovery.cjs");
+const { PlayTraceRecorder } = require("./recorder.cjs");
+const { ForegroundWatcher } = require("./watcher.cjs");
+const { UploadCoordinator } = require("./uploader.cjs");
 
 const isDev = !app.isPackaged;
+
+// Must be called before app.whenReady() so <video> streaming & Range seeking work cleanly
+protocol.registerSchemesAsPrivileged([
+  {
+    scheme: "playtrace-media",
+    privileges: {
+      standard: true,
+      secure: true,
+      stream: true,
+      supportFetchAPI: true,
+      bypassCSP: true,
+    },
+  },
+]);
 let mainWindow = null;
+let overlayWindow = null;
+let tray = null;
+let isQuitting = false;
+let isGameFocused = false;
+let lastActiveWindow = null;
+let detectedGame = null;
+
+const OVERLAY_COLLAPSED = { width: 28, height: 108 };
+const OVERLAY_EXPANDED = { width: 300, height: 344 };
+let overlayEnabled = true;
+let overlayExpanded = false;
+let overlayCenterYRatio = 0.5;
+let overlayDragStartY = 0;
+
+let consentState = {
+  accepted: false,
+  consentId: null,
+  acceptedAt: null,
+  isAdultOrParentalVerified: false,
+};
 
 if (!isDev) {
   const gotTheLock = app.requestSingleInstanceLock();
@@ -112,10 +160,18 @@ function listLocalRecordings() {
       const fullPath = path.join(dir, name);
       try {
         const stat = fs.statSync(fullPath);
-        // Check optional JSON metadata sidecar (`<filename>.json`) for game tag & duration
         let gameName = "Unknown Game";
         let gameId = "";
         let durationSec = null;
+        let encoderUsed = null;
+        let fps = null;
+        let resolution = null;
+        let bitrateKbps = null;
+        let avgCpuPct = null;
+        let sha256 = null;
+        let sessionId = null;
+        let consentId = null;
+
         const metaPath = fullPath.replace(/\.(mp4|mkv|webm)$/i, ".json");
         if (fs.existsSync(metaPath)) {
           try {
@@ -125,25 +181,50 @@ function listLocalRecordings() {
             if (typeof meta?.durationSec === "number") {
               durationSec = meta.durationSec;
             }
+            if (meta?.encoderUsed) encoderUsed = String(meta.encoderUsed);
+            if (typeof meta?.fps === "number") fps = meta.fps;
+            if (meta?.resolution) resolution = String(meta.resolution);
+            if (typeof meta?.bitrateKbps === "number") {
+              bitrateKbps = meta.bitrateKbps;
+            }
+            if (typeof meta?.avgCpuPct === "number") avgCpuPct = meta.avgCpuPct;
+            if (meta?.sha256) sha256 = String(meta.sha256);
+            if (meta?.sessionId) sessionId = String(meta.sessionId);
+            if (meta?.consentId) consentId = String(meta.consentId);
           } catch {
             // ignore malformed sidecar
           }
         } else {
-          // Fallback: infer from filename `<YYYY-MM-DD>_<game>_chunk_001.mp4`
+          // Fallback: infer from filename `<YYYY-MM-DD>_<game-slug>_chunk_001.mp4`
           const parts = name.replace(/\.(mp4|mkv|webm)$/i, "").split("_");
           if (parts.length >= 2 && /^\d{4}-\d{2}-\d{2}$/.test(parts[0])) {
             gameName = parts[1].replace(/-/g, " ");
           }
         }
 
+        const relPath = `${folder}/${name}`;
+        const mediaUrl = `playtrace-media://clip/${relPath
+          .split("/")
+          .map(encodeURIComponent)
+          .join("/")}`;
+
         items.push({
           id: `${folder}:${name}`,
           fileName: name,
           path: fullPath,
+          mediaUrl,
           status: folder,
           gameName,
           gameId,
           durationSec,
+          encoderUsed,
+          fps,
+          resolution,
+          bitrateKbps,
+          avgCpuPct,
+          sha256,
+          sessionId,
+          consentId,
           sizeBytes: stat.size,
           createdAt: stat.birthtime.toISOString(),
         });
@@ -156,31 +237,448 @@ function listLocalRecordings() {
   return { bufferDir: root, items };
 }
 
-ipcMain.handle("system:getInfo", async () => {
-  return getSystemInfo();
-});
+let recorder = null;
+let watcher = null;
+let uploader = null;
+let statusBroadcastTimer = null;
 
-ipcMain.handle("apps:discover", async () => {
-  return await discoverInstalledApps();
-});
+function buildCombinedStatus() {
+  const rec = recorder
+    ? recorder.getStatus()
+    : {
+        state: "idle",
+        ffmpegOk: false,
+        ffmpegVersion: null,
+        ffmpegError: null,
+        encoder: null,
+        captureMode: "gfxcapture",
+        activeGame: null,
+        systemCpuPct: 0,
+        recorderCpuPct: 0,
+        encodingSpeed: null,
+        liveFps: 0,
+        elapsedSec: 0,
+        lowerProfileHint: false,
+        pendingUploadBytes: 0,
+        totalBufferBytes: 0,
+        freeDiskGb: null,
+        settings: {},
+        lastError: null,
+        alert: null,
+      };
+  const uploadSummary = uploader
+    ? uploader.getSummary()
+    : { status: "idle", readyCount: 0, readyBytes: 0 };
 
-ipcMain.handle("apps:pickCustom", async () => {
-  return await pickCustomApp(mainWindow);
-});
+  return {
+    ...rec,
+    consent: consentState,
+    watcherActive: Boolean(watcher?.timer),
+    isGameFocused,
+    activeWindowExe: lastActiveWindow?.exeName || null,
+    detectedGame: detectedGame
+      ? { id: detectedGame.id, name: detectedGame.name, executable: detectedGame.executable }
+      : null,
+    upload: uploadSummary,
+  };
+}
 
-ipcMain.handle("apps:resolveIcons", async (_event, targets) => {
-  return await resolveAppIcons(targets);
-});
+function getOverlayPrefsPath() {
+  return path.join(app.getPath("userData"), "overlay_prefs.json");
+}
 
-ipcMain.handle("recordings:list", async () => {
-  return listLocalRecordings();
-});
+function loadOverlayPrefs() {
+  try {
+    const p = getOverlayPrefsPath();
+    if (!fs.existsSync(p)) return;
+    const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+    if (typeof raw.enabled === "boolean") overlayEnabled = raw.enabled;
+    if (typeof raw.centerYRatio === "number" && Number.isFinite(raw.centerYRatio)) {
+      overlayCenterYRatio = Math.max(0.06, Math.min(0.94, raw.centerYRatio));
+    }
+  } catch {
+    // ignore corrupt prefs
+  }
+}
 
-ipcMain.handle("recordings:openFolder", async (_event, targetPath) => {
+function saveOverlayPrefs() {
+  try {
+    fs.writeFileSync(
+      getOverlayPrefsPath(),
+      JSON.stringify(
+        { enabled: overlayEnabled, centerYRatio: overlayCenterYRatio },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+  } catch {
+    // ignore
+  }
+}
+
+function computeOverlayBounds() {
+  const display = screen.getPrimaryDisplay();
+  const { x: dx, y: dy, width: dw, height: dh } = display.bounds;
+  const size = overlayExpanded ? OVERLAY_EXPANDED : OVERLAY_COLLAPSED;
+  const desiredCenterY = dy + dh * overlayCenterYRatio;
+  const y = Math.round(
+    Math.max(dy, Math.min(dy + dh - size.height, desiredCenterY - size.height / 2)),
+  );
+  const x = Math.round(dx + dw - size.width);
+  return { x, y, width: size.width, height: size.height };
+}
+
+function applyOverlayBounds() {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  overlayWindow.setBounds(computeOverlayBounds(), false);
+}
+
+function createOverlayWindow() {
+  if (process.platform !== "win32" && process.platform !== "darwin") return;
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    if (overlayEnabled) {
+      applyOverlayBounds();
+      overlayWindow.showInactive();
+    } else {
+      overlayWindow.hide();
+    }
+    return;
+  }
+
+  const bounds = computeOverlayBounds();
+  overlayWindow = new BrowserWindow({
+    ...bounds,
+    frame: false,
+    transparent: true,
+    backgroundColor: "#00000000",
+    resizable: false,
+    movable: false,
+    minimizable: false,
+    maximizable: false,
+    fullscreenable: false,
+    skipTaskbar: true,
+    alwaysOnTop: true,
+    focusable: false,
+    hasShadow: false,
+    show: false,
+    webPreferences: {
+      preload: path.join(__dirname, "preload.cjs"),
+      contextIsolation: true,
+      nodeIntegration: false,
+    },
+  });
+
+  overlayWindow.setAlwaysOnTop(true, "screen-saver");
+  overlayWindow.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
+
+  overlayWindow.once("ready-to-show", () => {
+    if (overlayWindow && !overlayWindow.isDestroyed() && overlayEnabled) {
+      applyOverlayBounds();
+      overlayWindow.showInactive();
+      overlayWindow.webContents.send("overlay:expanded", overlayExpanded);
+      overlayWindow.webContents.send("recorder:status", buildCombinedStatus());
+    }
+  });
+
+  overlayWindow.on("closed", () => {
+    overlayWindow = null;
+  });
+
+  if (isDev) {
+    overlayWindow.loadURL("http://localhost:5173/#overlay");
+  } else {
+    overlayWindow.loadFile(path.join(__dirname, "../dist/index.html"), {
+      hash: "overlay",
+    });
+  }
+}
+
+function broadcastStatus() {
+  const status = buildCombinedStatus();
+  updateTrayMenu(status);
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send("recorder:status", status);
+  }
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.webContents.send("recorder:status", status);
+  }
+}
+
+function updateTrayMenu(status) {
+  if (!tray) return;
+  const recording = status.state === "recording";
+  const label = recording
+    ? `PlayTrace — Recording ${status.activeGame?.name || "session"}`
+    : status.consent?.accepted
+      ? "PlayTrace — Armed (watching games)"
+      : "PlayTrace — Ready (awaiting consent)";
+  tray.setToolTip(label);
+
+  const menu = Menu.buildFromTemplate([
+    { label, enabled: false },
+    { type: "separator" },
+    {
+      label: "Show PlayTrace",
+      click: () => {
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.show();
+          mainWindow.focus();
+        }
+      },
+    },
+    {
+      label: "Show Edge Sidebar",
+      type: "checkbox",
+      checked: overlayEnabled,
+      click: (item) => {
+        overlayEnabled = Boolean(item.checked);
+        saveOverlayPrefs();
+        if (overlayEnabled) {
+          createOverlayWindow();
+          overlayWindow?.showInactive();
+        } else {
+          overlayWindow?.hide();
+        }
+        updateTrayMenu(buildCombinedStatus());
+      },
+    },
+    ...(recording
+      ? [
+          {
+            label: "Stop Recording",
+            click: () => {
+              recorder?.stopRecording();
+            },
+          },
+        ]
+      : []),
+    { type: "separator" },
+    {
+      label: "Quit",
+      click: () => {
+        app.quit();
+      },
+    },
+  ]);
+  tray.setContextMenu(menu);
+}
+
+function createTray() {
+  try {
+    const iconPath = path.join(__dirname, "../build/icon.png");
+    const img = nativeImage.createFromPath(iconPath);
+    const trayIcon = img.isEmpty()
+      ? img
+      : img.resize({ width: 16, height: 16, quality: "best" });
+    tray = new Tray(trayIcon);
+    tray.on("click", () => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.show();
+        mainWindow.focus();
+      }
+    });
+    updateTrayMenu(buildCombinedStatus());
+  } catch (err) {
+    console.warn("[PlayTrace] Tray initialization failed:", err.message);
+  }
+}
+
+function initCaptureSubsystem() {
+  uploader = new UploadCoordinator({
+    getBufferRoot,
+    shouldPause: () =>
+      Boolean(recorder?.settings?.pauseUploadsWhileGaming && isGameFocused),
+  });
+
+  recorder = new PlayTraceRecorder({
+    userDataDir: app.getPath("userData"),
+    getBufferRoot,
+    onStatusChange: () => broadcastStatus(),
+  });
+
+  watcher = new ForegroundWatcher({
+    onTick: ({ window, matchedApp }) => {
+      lastActiveWindow = window;
+      detectedGame = matchedApp || null;
+    },
+    onGameFocusChanged: (focused) => {
+      isGameFocused = focused;
+      broadcastStatus();
+    },
+    onGameReady: ({ app: matchedApp, hwnd }) => {
+      if (!consentState.accepted || !consentState.consentId) {
+        return;
+      }
+      if (recorder.proc) return;
+      recorder.startRecording({
+        app: matchedApp,
+        hwnd,
+        consentId: consentState.consentId,
+        isManualTest: false,
+      });
+    },
+    onFocusLostTimeout: () => {
+      if (recorder.proc && !recorder.activeSession?.isManualTest) {
+        recorder.stopRecording();
+      }
+    },
+  });
+
+  watcher.start();
+
+  // Recover any playable leftover chunks from previous crash/shutdown
+  recorder.recoverLeftoverChunks().then((count) => {
+    if (count > 0) {
+      console.log(`[PlayTrace] Recovered ${count} leftover chunk(s) on startup.`);
+      broadcastStatus();
+    }
+  });
+
+  // Push live telemetry (FPS, CPU %, timer, active window) every 1s
+  statusBroadcastTimer = setInterval(() => {
+    broadcastStatus();
+  }, 1000);
+}
+
+// IPC Handlers
+ipcMain.handle("system:getInfo", async () => getSystemInfo());
+ipcMain.handle("apps:discover", async () => await discoverInstalledApps());
+ipcMain.handle("apps:pickCustom", async () => await pickCustomApp(mainWindow));
+ipcMain.handle("apps:resolveIcons", async (_e, targets) => await resolveAppIcons(targets));
+ipcMain.handle("apps:syncSelected", async (_e, apps) => {
+  watcher?.setSelectedApps(apps);
+  return { ok: true, count: Array.isArray(apps) ? apps.length : 0 };
+});
+ipcMain.handle("recordings:list", async () => listLocalRecordings());
+ipcMain.handle("recordings:openFolder", async (_e, targetPath) => {
   const dir = targetPath || getBufferRoot();
   if (fs.existsSync(dir)) {
     await shell.openPath(dir);
   }
+});
+ipcMain.handle("recordings:openFile", async (_e, targetPath) => {
+  if (!targetPath || typeof targetPath !== "string") return false;
+  const root = path.resolve(getBufferRoot());
+  const resolved = path.resolve(targetPath);
+  const allowedPrefix = root.toLowerCase().endsWith(path.sep)
+    ? root.toLowerCase()
+    : `${root.toLowerCase()}${path.sep}`;
+  if (!resolved.toLowerCase().startsWith(allowedPrefix)) return false;
+  if (!/\.(mp4|mkv|webm)$/i.test(resolved) || !fs.existsSync(resolved)) {
+    return false;
+  }
+  await shell.openPath(resolved);
+  return true;
+});
+ipcMain.handle("settings:get", async () => recorder?.settings ?? {});
+ipcMain.handle("settings:update", async (_e, patch) => {
+  if (!recorder) return null;
+  return recorder.updateSettings(patch || {});
+});
+ipcMain.handle("consent:get", async () => consentState);
+ipcMain.handle("consent:accept", async (_e, options) => {
+  consentState = {
+    accepted: true,
+    consentId: crypto.randomUUID(),
+    acceptedAt: new Date().toISOString(),
+    isAdultOrParentalVerified: Boolean(options?.isAdultOrParentalVerified),
+  };
+  broadcastStatus();
+  return consentState;
+});
+ipcMain.handle("consent:revoke", async () => {
+  consentState = {
+    accepted: false,
+    consentId: null,
+    acceptedAt: null,
+    isAdultOrParentalVerified: false,
+  };
+  if (recorder?.proc) {
+    await recorder.stopRecording();
+  }
+  broadcastStatus();
+  return consentState;
+});
+ipcMain.handle("recorder:getStatus", async () => buildCombinedStatus());
+ipcMain.handle("recorder:probe", async (_e, force = true) => {
+  if (!recorder) return { ok: false, error: "Recorder not initialized." };
+  return await recorder.probeEncoders({ force: Boolean(force) });
+});
+ipcMain.handle("recorder:startTest", async () => {
+  if (!recorder) return { ok: false, error: "Recorder not initialized." };
+  if (!consentState.accepted || !consentState.consentId) {
+    return {
+      ok: false,
+      error: "Please accept the player consent notice before recording.",
+    };
+  }
+  return await recorder.startRecording({
+    app: { id: "manual:desktop-test", name: "Desktop Test" },
+    hwnd: null,
+    monitorIdx: 0,
+    consentId: consentState.consentId,
+    isManualTest: true,
+  });
+});
+ipcMain.handle("recorder:stop", async () => {
+  if (!recorder) return { ok: true };
+  return await recorder.stopRecording();
+});
+ipcMain.handle("window:showMain", async () => {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    mainWindow.show();
+    mainWindow.focus();
+  }
+});
+ipcMain.handle("overlay:getEnabled", async () => overlayEnabled);
+ipcMain.handle("overlay:setEnabled", async (_e, enabled) => {
+  overlayEnabled = Boolean(enabled);
+  saveOverlayPrefs();
+  if (overlayEnabled) {
+    createOverlayWindow();
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      applyOverlayBounds();
+      overlayWindow.showInactive();
+    }
+  } else if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayExpanded = false;
+    overlayWindow.hide();
+  }
+  updateTrayMenu(buildCombinedStatus());
+  return overlayEnabled;
+});
+ipcMain.handle("overlay:setExpanded", async (_e, expanded) => {
+  overlayExpanded = Boolean(expanded);
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    applyOverlayBounds();
+    overlayWindow.setAlwaysOnTop(true, "screen-saver");
+    overlayWindow.webContents.send("overlay:expanded", overlayExpanded);
+  }
+  return overlayExpanded;
+});
+ipcMain.on("overlay:dragStart", () => {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  overlayDragStartY = overlayWindow.getBounds().y;
+});
+ipcMain.on("overlay:dragMove", (_e, deltaY) => {
+  if (!overlayWindow || overlayWindow.isDestroyed()) return;
+  const display = screen.getPrimaryDisplay();
+  const { x: dx, y: dy, width: dw, height: dh } = display.bounds;
+  const size = overlayExpanded ? OVERLAY_EXPANDED : OVERLAY_COLLAPSED;
+  const nextY = Math.round(
+    Math.max(dy, Math.min(dy + dh - size.height, overlayDragStartY + Number(deltaY || 0))),
+  );
+  const nextX = Math.round(dx + dw - size.width);
+  overlayCenterYRatio = Math.max(
+    0.05,
+    Math.min(0.95, (nextY + size.height / 2 - dy) / Math.max(1, dh)),
+  );
+  overlayWindow.setBounds({ x: nextX, y: nextY, width: size.width, height: size.height }, false);
+});
+ipcMain.on("overlay:dragEnd", () => {
+  saveOverlayPrefs();
 });
 
 function createWindow() {
@@ -218,6 +716,14 @@ function createWindow() {
     }
   });
 
+  mainWindow.on("closed", () => {
+    mainWindow = null;
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.destroy();
+      overlayWindow = null;
+    }
+  });
+
   if (isDev) {
     mainWindow.loadURL("http://localhost:5173");
   } else {
@@ -225,7 +731,127 @@ function createWindow() {
   }
 }
 
+function registerMediaProtocol() {
+  const mimeForExt = (filePath) => {
+    const ext = path.extname(filePath).toLowerCase();
+    if (ext === ".webm") return "video/webm";
+    if (ext === ".mkv") return "video/x-matroska";
+    return "video/mp4";
+  };
+
+  protocol.handle("playtrace-media", (request) => {
+    try {
+      const url = new URL(request.url);
+      if (url.host !== "clip") {
+        return new Response("Not Found", { status: 404 });
+      }
+      const relParts = url.pathname
+        .split("/")
+        .filter(Boolean)
+        .map((p) => decodeURIComponent(p));
+      if (relParts.length < 2) {
+        return new Response("Bad Request", { status: 400 });
+      }
+
+      const root = path.resolve(getBufferRoot());
+      const resolved = path.resolve(root, ...relParts);
+      const allowedPrefix = root.toLowerCase().endsWith(path.sep)
+        ? root.toLowerCase()
+        : `${root.toLowerCase()}${path.sep}`;
+
+      if (!resolved.toLowerCase().startsWith(allowedPrefix)) {
+        return new Response("Forbidden", { status: 403 });
+      }
+      if (!/\.(mp4|mkv|webm)$/i.test(resolved) || !fs.existsSync(resolved)) {
+        return new Response("Not Found", { status: 404 });
+      }
+
+      const stat = fs.statSync(resolved);
+      const total = stat.size;
+      const contentType = mimeForExt(resolved);
+      const rangeHeader = request.headers.get("range");
+
+      let start = 0;
+      let end = Math.max(0, total - 1);
+      let statusCode = 200;
+
+      if (rangeHeader && total > 0) {
+        const m = /^bytes=(\d*)-(\d*)$/i.exec(rangeHeader.trim());
+        if (m) {
+          start = m[1] ? parseInt(m[1], 10) : 0;
+          end = m[2] ? parseInt(m[2], 10) : total - 1;
+          if (!Number.isFinite(start) || start < 0) start = 0;
+          if (!Number.isFinite(end) || end >= total) end = total - 1;
+          if (start > end || start >= total) {
+            return new Response(null, {
+              status: 416,
+              headers: { "Content-Range": `bytes */${total}` },
+            });
+          }
+          statusCode = 206;
+        }
+      }
+
+      const chunkSize = total > 0 ? end - start + 1 : 0;
+      const nodeStream = fs.createReadStream(resolved, { start, end });
+      let closed = false;
+      const webStream = new ReadableStream({
+        start(controller) {
+          nodeStream.on("data", (chunk) => {
+            if (closed) return;
+            try {
+              controller.enqueue(
+                chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk),
+              );
+            } catch {
+              closed = true;
+              nodeStream.destroy();
+            }
+          });
+          nodeStream.on("end", () => {
+            if (closed) return;
+            closed = true;
+            try {
+              controller.close();
+            } catch {
+              // ignore
+            }
+          });
+          nodeStream.on("error", (err) => {
+            if (closed) return;
+            closed = true;
+            try {
+              controller.error(err);
+            } catch {
+              // ignore
+            }
+          });
+        },
+        cancel() {
+          closed = true;
+          nodeStream.destroy();
+        },
+      });
+
+      const headers = {
+        "Content-Type": contentType,
+        "Accept-Ranges": "bytes",
+        "Content-Length": String(chunkSize),
+        "Cache-Control": "no-store",
+      };
+      if (statusCode === 206) {
+        headers["Content-Range"] = `bytes ${start}-${end}/${total}`;
+      }
+
+      return new Response(webStream, { status: statusCode, headers });
+    } catch {
+      return new Response("Internal Error", { status: 500 });
+    }
+  });
+}
+
 app.whenReady().then(() => {
+  registerMediaProtocol();
   session.defaultSession.setPermissionRequestHandler(
     (_webContents, permission, callback) => {
       if (permission === "geolocation") {
@@ -236,11 +862,42 @@ app.whenReady().then(() => {
     },
   );
 
+  loadOverlayPrefs();
+  initCaptureSubsystem();
+  createTray();
   createWindow();
+  createOverlayWindow();
+
+  screen.on("display-metrics-changed", () => {
+    applyOverlayBounds();
+  });
 
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+});
+
+app.on("before-quit", async (event) => {
+  if (isQuitting) return;
+  if (statusBroadcastTimer) {
+    clearInterval(statusBroadcastTimer);
+    statusBroadcastTimer = null;
+  }
+  watcher?.stop();
+  if (recorder?.proc) {
+    event.preventDefault();
+    isQuitting = true;
+    await recorder.stopRecording();
+    recorder.destroy();
+    app.quit();
+    return;
+  }
+  isQuitting = true;
+  if (overlayWindow && !overlayWindow.isDestroyed()) {
+    overlayWindow.destroy();
+    overlayWindow = null;
+  }
+  recorder?.destroy();
 });
 
 app.on("window-all-closed", () => {

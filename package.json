@@ -24,6 +24,15 @@
       "build/**/*",
       "package.json"
     ],
+    "extraResources": [
+      {
+        "from": "resources/ffmpeg",
+        "to": "ffmpeg",
+        "filter": [
+          "**/*"
+        ]
+      }
+    ],
     "mac": {
       "category": "public.app-category.utilities",
       "icon": "build/icon.icns",
@@ -55,6 +64,7 @@
   "dependencies": {
     "@supabase/supabase-js": "^2.121.0",
     "framer-motion": "^12.23.24",
+    "koffi": "^3.5.1",
     "lucide-react": "^1.94.0",
     "react": "^19.1.1",
     "react-dom": "^19.1.1"

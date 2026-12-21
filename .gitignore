@@ -14,3 +14,6 @@ release/
 *.log
 .DS_Store
 Thumbs.db
+
+# Bundled large FFmpeg binaries (download pinned build matching resources/ffmpeg/manifest.json)
+resources/ffmpeg/*.exe
