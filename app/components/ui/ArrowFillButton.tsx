@@ -19,6 +19,7 @@ export interface ArrowFillButtonOwnProps {
   href?: string;
   className?: string;
   bgColor?: string;
+  borderColor?: string;
   textColor?: string;
   fillBgColor?: string;
   fillTextColor?: string;
@@ -49,6 +50,7 @@ export function ArrowFillButton({
   href,
   className = "",
   bgColor = "#ff6a00",
+  borderColor,
   textColor = "#ffffff",
   fillBgColor = "#ffffff",
   fillTextColor = "#ff6a00",
@@ -139,16 +141,21 @@ export function ArrowFillButton({
     clearPressedState();
   };
 
+  const isWhiteBg = /^#fff(fff)?$/i.test(bgColor.trim());
+  const resolvedBorderColor =
+    borderColor ?? (isWhiteBg ? "rgba(24, 24, 27, 0.2)" : bgColor);
+
   const sharedClasses = `group relative inline-flex h-11 ${
     fullWidth ? "w-full" : "w-fit min-w-fit"
-  } items-center justify-center overflow-hidden rounded-full border border-(--btn-bg) px-6 pr-13 whitespace-nowrap text-[14px] font-semibold leading-none [text-rendering:geometricPrecision] [--icon-circle:2.15rem] [--icon-right:0.3rem] [--circle-inset-y:calc((100%-var(--icon-circle))/2)] ${
+  } items-center justify-center overflow-hidden rounded-full border border-(--btn-border) transition-colors duration-300 hover:border-(--btn-fill-bg-hover) px-6 pr-13 whitespace-nowrap text-[14px] font-semibold leading-none [text-rendering:geometricPrecision] [--icon-circle:2.15rem] [--icon-right:0.3rem] [--circle-inset-y:calc((100%-var(--icon-circle))/2)] ${
     usesUtilityBackground ? "" : "bg-(--btn-bg)"
-  } text-(--btn-text) ${
+  } ${isWhiteBg ? "shadow-[0_1px_3px_rgba(0,0,0,0.08)]" : ""} text-(--btn-text) ${
     isDisabled ? "cursor-not-allowed opacity-65" : "cursor-pointer"
   } ${className}`;
 
   const sharedStyle = {
     "--btn-bg": bgColor,
+    "--btn-border": resolvedBorderColor,
     "--btn-text": textColor,
     "--btn-fill-bg": fillBgColor,
     "--btn-fill-text": fillTextColor,

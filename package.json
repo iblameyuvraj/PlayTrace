@@ -62,12 +62,16 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@base-ui/react": "^1.10.0",
+    "@solar-icons/react": "^2.8.0",
     "@supabase/supabase-js": "^2.121.0",
+    "clsx": "^2.1.1",
     "framer-motion": "^12.23.24",
     "koffi": "^3.5.1",
     "lucide-react": "^1.94.0",
     "react": "^19.1.1",
-    "react-dom": "^19.1.1"
+    "react-dom": "^19.1.1",
+    "tailwind-merge": "^3.7.3"
   },
   "devDependencies": {
     "@tailwindcss/vite": "^4.1.14",

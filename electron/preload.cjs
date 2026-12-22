@@ -26,6 +26,15 @@ contextBridge.exposeInMainWorld("electronAPI", {
   setAutoLaunch: (enabled) =>
     ipcRenderer.invoke("app:setAutoLaunch", Boolean(enabled)),
   checkNetworkSignal: () => ipcRenderer.invoke("network:checkSignal"),
+  listLogs: (opts) => ipcRenderer.invoke("logs:list", opts),
+  writeLog: (payload) => ipcRenderer.invoke("logs:write", payload),
+  clearLogs: () => ipcRenderer.invoke("logs:clear"),
+  openLogsFolder: () => ipcRenderer.invoke("logs:openFolder"),
+  onLogEntry: (callback) => {
+    const handler = (_event, entry) => callback(entry);
+    ipcRenderer.on("logs:entry", handler);
+    return () => ipcRenderer.removeListener("logs:entry", handler);
+  },
   getOverlayEnabled: () => ipcRenderer.invoke("overlay:getEnabled"),
   setOverlayEnabled: (enabled) =>
     ipcRenderer.invoke("overlay:setEnabled", Boolean(enabled)),

@@ -104,23 +104,23 @@ export function DashboardShell({
   };
 
   return (
-    <div className="flex min-h-screen w-full flex-col bg-[#080809] text-white">
+    <div className="pt-themed-app flex min-h-screen w-full flex-col bg-[#080809] text-white">
       {/* Slim draggable window titlebar */}
       <header
-        className="sticky top-0 z-40 flex h-9 w-full shrink-0 select-none items-center justify-between border-b border-white/[0.08] bg-[#080809]/95 px-4 backdrop-blur-md"
+        className="sticky top-0 z-40 flex h-9 w-full shrink-0 select-none items-center justify-between border-b border-[color:var(--pt-border)] bg-[var(--pt-surface)] px-4 backdrop-blur-md"
         style={{ WebkitAppRegion: "drag" } as CSSProperties}
       >
         <div className="flex items-center gap-2 pl-[68px]">
           <span
             className={`inline-block size-1.5 rounded-full ${
-              isRecording ? "bg-red-500 animate-pulse" : "bg-[#FF6A00]"
+              isRecording ? "bg-red-500 animate-pulse" : "bg-[color:var(--pt-accent)]"
             }`}
           />
-          <span className="font-mono text-[11px] font-medium tracking-wider text-zinc-400">
+          <span className="font-mono text-[11px] font-medium tracking-wider text-[color:var(--pt-text-muted)]">
             PlayTrace
           </span>
           {isRecording ? (
-            <span className="ml-1 rounded bg-red-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-red-300">
+            <span className="ml-1 rounded bg-red-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-red-400">
               REC {formatElapsed(status?.elapsedSec ?? 0)} •{" "}
               {liveFps > 0 ? `${liveFps} fps` : `${targetFps} fps`}
             </span>
@@ -131,16 +131,16 @@ export function DashboardShell({
           className="flex items-center gap-2.5"
           style={{ WebkitAppRegion: "no-drag" } as CSSProperties}
         >
-          <span className="font-mono text-[10.5px] text-zinc-500">
+          <span className="font-mono text-[10.5px] text-[color:var(--pt-text-muted)]">
             {cafeName}
           </span>
           <button
             type="button"
             onClick={onLockApp}
             title="Lock PlayTrace"
-            className="inline-flex h-6 items-center gap-1 rounded-full border border-white/10 bg-[#141419] px-2.5 font-mono text-[10px] font-medium text-zinc-300 transition hover:border-[#FF6A00]/60 hover:text-white cursor-pointer"
+            className="inline-flex h-6 items-center gap-1 rounded-full border border-[color:var(--pt-border-strong)] bg-[var(--pt-surface-active)] px-2.5 font-mono text-[10px] font-medium text-[color:var(--pt-text)] transition hover:border-[color:var(--pt-accent)] cursor-pointer"
           >
-            <LockKeyhole className="size-3 text-[#FF6A00]" />
+            <LockKeyhole className="size-3 text-[color:var(--pt-accent)]" />
             <span>Lock</span>
           </button>
         </div>
@@ -149,7 +149,7 @@ export function DashboardShell({
       <div className="flex flex-1 min-h-0">
         {/* Toggleable Collapsible Sidebar */}
         <aside
-          className={`flex shrink-0 flex-col border-r border-white/[0.08] bg-[#0b0b0d] p-3 transition-[width] duration-200 ease-out ${
+          className={`flex shrink-0 flex-col border-r border-[color:var(--pt-border)] bg-[var(--pt-panel)] p-3 transition-[width] duration-200 ease-out ${
             collapsed ? "w-[72px]" : "w-64"
           }`}
         >
@@ -173,7 +173,7 @@ export function DashboardShell({
               onClick={() => setCollapsed((c) => !c)}
               aria-label={collapsed ? "Expand sidebar" : "Collapse sidebar"}
               title={collapsed ? "Expand sidebar" : "Collapse sidebar"}
-              className="grid size-8 shrink-0 place-items-center rounded-lg border border-white/10 bg-[#141418] text-zinc-400 transition hover:border-white/25 hover:text-white cursor-pointer"
+              className="grid size-8 shrink-0 place-items-center rounded-lg border border-[color:var(--pt-border-strong)] bg-[var(--pt-surface-active)] text-[color:var(--pt-text-muted)] transition hover:text-[color:var(--pt-text)] cursor-pointer"
             >
               {collapsed ? (
                 <PanelLeftOpen className="size-4" />
@@ -198,13 +198,13 @@ export function DashboardShell({
                     collapsed ? "justify-center px-0" : ""
                   } ${
                     active
-                      ? "bg-[#FF6A00]/15 text-white shadow-[inset_0_0_0_1px_rgba(255,106,0,0.35)]"
-                      : "text-zinc-400 hover:bg-white/[0.04] hover:text-white"
+                      ? "bg-[var(--pt-accent-soft)] text-[color:var(--pt-text)] ring-1 ring-[color:var(--pt-accent)]/45"
+                      : "text-[color:var(--pt-text-muted)] hover:bg-[var(--pt-surface-active)] hover:text-[color:var(--pt-text)]"
                   }`}
                 >
                   <Icon
                     className={`size-4 shrink-0 ${
-                      active ? "text-[#FF6A00]" : "text-zinc-400"
+                      active ? "text-[color:var(--pt-accent)]" : "text-[color:var(--pt-text-muted)]"
                     }`}
                   />
                   {!collapsed ? (

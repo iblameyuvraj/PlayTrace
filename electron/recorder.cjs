@@ -339,9 +339,10 @@ function buildFilterAndEncoderArgs({
 }
 
 class PlayTraceRecorder {
-  constructor({ userDataDir, getBufferRoot, onStatusChange }) {
+  constructor({ userDataDir, getBufferRoot, logger, onStatusChange }) {
     this.userDataDir = userDataDir;
     this.getBufferRoot = getBufferRoot;
+    this.logger = logger || null;
     this.onStatusChange = onStatusChange;
 
     this.settings = { ...DEFAULT_SETTINGS };
@@ -529,6 +530,11 @@ class PlayTraceRecorder {
         this.saveEncoderCache(result);
         this.lastError = null;
         this.alert = null;
+        this.logger?.success("FFMPEG", `Encoder probe selected: ${encoder}`, {
+          encoder,
+          captureMode: result.captureMode,
+          ffmpegVersion: ff.version,
+        });
         if (this.state === "probing") this.state = "idle";
         this.emitStatus();
         return result;
@@ -541,6 +547,11 @@ class PlayTraceRecorder {
         ? "No working encoder found (tried NVENC, AMF, QSV, libx264)."
         : "No hardware GPU encoder passed probe (NVENC/AMF/QSV). Enable software fallback in Settings if needed.";
     this.lastError = error;
+    this.logger?.error("FFMPEG", error, {
+      critical: true,
+      code: "ENCODER_PROBE_FAILED",
+      attempts,
+    });
     if (this.state === "probing") this.state = "idle";
     this.emitStatus();
     return {
@@ -687,6 +698,11 @@ class PlayTraceRecorder {
     const stats = this.getDiskStats();
     if (stats.freeGb != null && stats.freeGb < MIN_FREE_DISK_GB) {
       this.alert = `Low disk space (${stats.freeGb} GB free < ${MIN_FREE_DISK_GB} GB limit). Recording stopped.`;
+      this.logger?.error("DISK", this.alert, {
+        critical: true,
+        code: "LOW_DISK_SPACE",
+        freeGb: stats.freeGb,
+      });
       return { ok: false, reason: this.alert, stats };
     }
 
@@ -724,6 +740,11 @@ class PlayTraceRecorder {
 
     if (totalBytes >= capBytes) {
       this.alert = `Buffer cap reached (${this.settings.maxBufferGb} GB) with no uploaded clips left to prune. Recording stopped.`;
+      this.logger?.error("DISK", this.alert, {
+        critical: true,
+        code: "BUFFER_CAP_FULL",
+        maxBufferGb: this.settings.maxBufferGb,
+      });
       return { ok: false, reason: this.alert, stats: this.getDiskStats() };
     }
 
@@ -839,6 +860,12 @@ class PlayTraceRecorder {
     };
 
     fs.writeFileSync(jsonPath, JSON.stringify(sidecar, null, 2), "utf8");
+    this.logger?.success("RECORDER", `Chunk saved: ${fileName}`, {
+      gameName: sessionMeta.gameName,
+      durationSec,
+      encoderUsed: sessionMeta.encoderUsed,
+      avgCpuPct,
+    });
     this.emitStatus();
   }
 
@@ -1160,9 +1187,27 @@ class PlayTraceRecorder {
       });
 
       this.startHealthCheck(session);
+      this.logger?.info(
+        "RECORDER",
+        `Recording started: ${gameName} (${resolution} @ ${fps}fps, ${probe.encoder})`,
+        {
+          gameName,
+          gameId,
+          sessionId,
+          encoder: probe.encoder,
+          captureMode: resolvedCaptureMode,
+          isManualTest,
+        },
+      );
 
       child.on("error", (err) => {
         this.lastError = `FFmpeg spawn error: ${err.message}`;
+        this.logger?.error("FFMPEG", this.lastError, {
+          critical: true,
+          code: "FFMPEG_SPAWN_ERROR",
+          gameName,
+          stack: err.stack || null,
+        });
         this.exitPromise = this.handleProcessExit(session, -1);
       });
 
@@ -1295,6 +1340,11 @@ class PlayTraceRecorder {
     if (code !== 0) {
       this.lastError =
         this.lastError || `FFmpeg exited unexpectedly (code ${code}).`;
+      this.logger?.error("FFMPEG", this.lastError, {
+        code: "FFMPEG_EXIT_NONZERO",
+        exitCode: code,
+        gameName: session.gameName,
+      });
       this.scheduleRestartIfAllowed(session);
     } else {
       this.activeSession = null;
@@ -1303,6 +1353,7 @@ class PlayTraceRecorder {
       this.currentSpeed = null;
       this.liveFps = 0;
       this.elapsedSec = 0;
+      this.logger?.info("RECORDER", `Recording finished cleanly: ${session.gameName}`);
       this.emitStatus();
     }
   }
@@ -1326,6 +1377,11 @@ class PlayTraceRecorder {
       this.state = "error";
       this.alert =
         "Recording stopped after 3 unexpected failures in 5 minutes.";
+      this.logger?.error("RECORDER", this.alert, {
+        critical: true,
+        code: "MAX_RESTARTS_EXCEEDED",
+        gameName: session.gameName,
+      });
       this.emitStatus();
       return;
     }

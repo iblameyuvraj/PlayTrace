@@ -27,6 +27,7 @@ import type {
 
 interface RecordingsPageProps {
   profile: ProfileRecord;
+  themeTone?: "dark" | "light";
 }
 
 interface DateFolderGroup {
@@ -134,7 +135,7 @@ function buildSamplePreviewItems(
   return items;
 }
 
-export function RecordingsPage({ profile }: RecordingsPageProps) {
+export function RecordingsPage({ profile, themeTone = "dark" }: RecordingsPageProps) {
   const [realItems, setRealItems] = useState<LocalRecordingItem[]>([]);
   const [discoveredApps, setDiscoveredApps] = useState<DiscoveredApp[]>([]);
   const [resolvedIconMap, setResolvedIconMap] = useState<Map<string, string>>(
@@ -348,8 +349,8 @@ export function RecordingsPage({ profile }: RecordingsPageProps) {
     <span
       className={`rounded-full border px-2 py-0.5 font-mono text-[10px] uppercase ${
         status === "uploaded"
-          ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
-          : "border-amber-500/30 bg-amber-500/10 text-amber-200"
+          ? "border-emerald-500/35 bg-emerald-500/10 text-emerald-300"
+          : "border-amber-500/40 bg-amber-500/10 text-amber-300"
       }`}
     >
       {status.replace("_", " ")}
@@ -510,8 +511,8 @@ export function RecordingsPage({ profile }: RecordingsPageProps) {
                       onClick={() => setSelectedAppFilter(appName)}
                       className={`flex w-full items-center justify-between rounded-lg px-2.5 py-2 text-left text-xs transition cursor-pointer ${
                         selected
-                          ? "bg-white/15 font-medium text-white"
-                          : "text-zinc-300 hover:bg-white/[0.05]"
+                          ? "bg-[var(--pt-accent-soft)] font-medium text-[color:var(--pt-text)] ring-1 ring-[color:var(--pt-accent)]/40"
+                          : "text-[color:var(--pt-text-muted)] hover:bg-[var(--pt-surface-active)] hover:text-[color:var(--pt-text)]"
                       }`}
                     >
                       <span className="flex items-center gap-2 truncate">
@@ -791,7 +792,7 @@ export function RecordingsPage({ profile }: RecordingsPageProps) {
                   subtitle={folder.subtitle}
                   tags={folder.games}
                   icons={folder.icons}
-                  theme="dark"
+                  theme={themeTone}
                   onOpen={() => {
                     setOpenDateKey(folder.dateKey);
                     setSelectedAppFilter(null);

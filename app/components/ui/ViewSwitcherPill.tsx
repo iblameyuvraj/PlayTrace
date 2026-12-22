@@ -65,7 +65,7 @@ export function ViewSwitcherPill({ value, onChange }: ViewSwitcherPillProps) {
     <div
       role="tablist"
       aria-label="View mode"
-      className="inline-flex h-9 items-center rounded-full border border-white/[0.08] bg-[#222226]/90 p-1 shadow-[inset_0_1px_0_rgba(255,255,255,0.06)] backdrop-blur-md"
+      className="inline-flex h-9 items-center rounded-full border border-[color:var(--pt-border-strong)] bg-[var(--pt-panel)] p-1 shadow-sm backdrop-blur-md"
     >
       {ITEMS.map((item) => {
         const active = value === item.id;
@@ -74,7 +74,7 @@ export function ViewSwitcherPill({ value, onChange }: ViewSwitcherPillProps) {
             {item.dividerBefore ? (
               <span
                 aria-hidden="true"
-                className="mx-1 h-4 w-px bg-white/[0.14]"
+                className="mx-1 h-4 w-px bg-[color:var(--pt-border-strong)]"
               />
             ) : null}
             <button
@@ -90,12 +90,14 @@ export function ViewSwitcherPill({ value, onChange }: ViewSwitcherPillProps) {
                 <motion.span
                   layoutId="recordings-view-pill"
                   transition={{ type: "spring", stiffness: 420, damping: 32 }}
-                  className="absolute inset-0 rounded-full bg-white/[0.14] shadow-[inset_0_1px_0_rgba(255,255,255,0.18)]"
+                  className="absolute inset-0 rounded-full bg-[var(--pt-surface)] shadow-sm ring-1 ring-[color:var(--pt-border)]"
                 />
               ) : null}
               <span
                 className={`relative z-10 transition-colors ${
-                  active ? "text-white" : "text-zinc-400 hover:text-zinc-200"
+                  active
+                    ? "text-[color:var(--pt-text)]"
+                    : "text-[color:var(--pt-text-muted)] hover:text-[color:var(--pt-text)]"
                 }`}
               >
                 {item.icon("size-[15px]")}

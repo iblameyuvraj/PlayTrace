@@ -10,6 +10,7 @@ import {
 } from "lucide-react";
 import { motion } from "framer-motion";
 import { ArrowFillButton } from "@/components/ui/ArrowFillButton";
+import { emitAppLog } from "@/lib/logsSync";
 import { supabase } from "@/components/supabase/client";
 import {
   isValidPin,
@@ -210,6 +211,15 @@ export function PinLockScreen({
       }
       saveLockoutState(lockoutKey, { failedAttempts: 0, lockedUntil: null });
       setLockout({ failedAttempts: 0, lockedUntil: null });
+      void emitAppLog({
+        level: mode === "setup" ? "info" : "success",
+        tag: "PIN",
+        message:
+          mode === "setup"
+            ? "Master PIN configured for this PlayTrace station."
+            : "Master PIN reset verified via account password.",
+        meta: { mode, profileId: profile.id },
+      });
       onUnlocked("master", res.record);
       return;
     }
@@ -232,6 +242,17 @@ export function PinLockScreen({
         setLockout(nextState);
         saveLockoutState(lockoutKey, nextState);
         setNow(Date.now());
+        void emitAppLog({
+          level: "error",
+          tag: "PIN",
+          message: `3 failed PIN attempts — station locked for ${durationLabel}.`,
+          meta: {
+            critical: nextAttempts > 3,
+            failedAttempts: nextAttempts,
+            cooldownLabel: durationLabel,
+            profileId: profile.id,
+          },
+        });
         setError(
           `3 incorrect attempts. PIN entry locked for ${durationLabel}.`,
         );
@@ -245,6 +266,12 @@ export function PinLockScreen({
         };
         setLockout(nextState);
         saveLockoutState(lockoutKey, nextState);
+        void emitAppLog({
+          level: "warn",
+          tag: "PIN",
+          message: `Incorrect PIN entered (${attemptsLeft} attempt${attemptsLeft === 1 ? "" : "s"} left before ${nextCooldownLabel} cooldown).`,
+          meta: { failedAttempts: nextAttempts, profileId: profile.id },
+        });
         setError(
           `Incorrect PIN. ${attemptsLeft} attempt${attemptsLeft === 1 ? "" : "s"} left before ${nextCooldownLabel} cooldown.`,
         );
@@ -254,6 +281,12 @@ export function PinLockScreen({
 
     saveLockoutState(lockoutKey, { failedAttempts: 0, lockedUntil: null });
     setLockout({ failedAttempts: 0, lockedUntil: null });
+    void emitAppLog({
+      level: "success",
+      tag: "PIN",
+      message: `Station unlocked in ${res.role === "master" ? "Master Admin" : "Staff User"} mode.`,
+      meta: { role: res.role, profileId: profile.id },
+    });
     onUnlocked(res.role);
   };
 
@@ -280,7 +313,7 @@ export function PinLockScreen({
             : "Enter Master PIN (full access) or User PIN (queue & status view).";
 
   return (
-    <div className="relative flex min-h-screen w-full flex-col items-center justify-center bg-[#080809] px-6 text-white">
+    <div className="pt-themed-app relative flex min-h-screen w-full flex-col items-center justify-center bg-[#080809] px-6 text-white">
       {/* Draggable window titlebar strip */}
       <div
         className="pointer-events-auto fixed inset-x-0 top-0 z-30 h-9"

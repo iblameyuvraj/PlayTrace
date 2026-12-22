@@ -177,7 +177,7 @@ export function AppSelector({
   };
 
   return (
-    <div className="relative flex min-h-screen w-full flex-col bg-[#080809] text-white">
+    <div className="pt-themed-app relative flex min-h-screen w-full flex-col bg-[#080809] text-white">
       {/* Draggable top strip */}
       <div
         className="pointer-events-auto fixed inset-x-0 top-0 z-30 h-9"

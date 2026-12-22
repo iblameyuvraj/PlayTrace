@@ -177,7 +177,7 @@ export function StaffStatusView({ profile, onLockApp }: StaffStatusViewProps) {
   const downlinkText = getBrowserDownlink();
 
   return (
-    <div className="flex min-h-screen w-full flex-col bg-[#080809] text-white">
+    <div className="pt-themed-app flex min-h-screen w-full flex-col bg-[#080809] text-white">
       {/* Slim draggable titlebar with Lock button */}
       <header
         className="sticky top-0 z-40 flex h-9 w-full shrink-0 select-none items-center justify-between border-b border-white/[0.08] bg-[#080809]/95 px-4 backdrop-blur-md"

@@ -11,7 +11,10 @@ import {
 } from "@/components/dashboard/DashboardShell";
 import { HomePage } from "@/components/dashboard/HomePage";
 import { RecordingsPage } from "@/components/dashboard/RecordingsPage";
-import { SettingsPage } from "@/components/dashboard/SettingsPage";
+import {
+  SettingsPage,
+  type ThemePreference,
+} from "@/components/dashboard/SettingsPage";
 import { StaffStatusView } from "@/components/dashboard/StaffStatusView";
 import { PlayTracePreloader } from "@/components/loading/PlayTracePreloader";
 import { ProfileOnboarding } from "@/components/profile/ProfileOnboarding";
@@ -21,6 +24,25 @@ import {
   type PinRole,
   type ProfileRecord,
 } from "@/components/supabase/profiles";
+import {
+  CUSTOM_THEME_STORAGE_KEY,
+  THEME_STORAGE_KEY,
+  applyAppTheme,
+  customTokensFromTheme,
+  getResolvedToneForTheme,
+  getSavedActiveThemeId,
+  getSavedCustomTheme,
+  getSavedRecentColors,
+  getSavedThemePreference,
+  inferToneFromBg,
+  recordRecentColor,
+  saveActiveThemeId,
+  saveCustomTheme,
+  type ActiveThemeId,
+  type CustomThemeTokens,
+  type PredefinedThemeId,
+} from "@/lib/appColor";
+import { startSupabaseLogSync } from "@/lib/logsSync";
 
 export function App() {
   const [showPreloader, setShowPreloader] = useState(true);
@@ -31,7 +53,108 @@ export function App() {
   const [unlockRole, setUnlockRole] = useState<PinRole | null>(null);
   const [editingApps, setEditingApps] = useState(false);
   const [activeTab, setActiveTab] = useState<DashboardTab>("home");
+  const [themePreference, setThemePreference] = useState<ThemePreference>(
+    getSavedThemePreference,
+  );
+  const [activeThemeId, setActiveThemeId] = useState<ActiveThemeId>(
+    getSavedActiveThemeId,
+  );
+  const [customTheme, setCustomTheme] = useState<CustomThemeTokens>(
+    getSavedCustomTheme,
+  );
+  const [recentColors, setRecentColors] = useState<string[]>(
+    getSavedRecentColors,
+  );
+  const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(() =>
+    typeof window !== "undefined"
+      ? window.matchMedia("(prefers-color-scheme: dark)").matches
+      : true,
+  );
   const loadedUserIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    const mq = window.matchMedia("(prefers-color-scheme: dark)");
+    const onChange = (e: MediaQueryListEvent) => setSystemPrefersDark(e.matches);
+    setSystemPrefersDark(mq.matches);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  const resolvedTone = getResolvedToneForTheme(
+    activeThemeId,
+    themePreference,
+    systemPrefersDark,
+    customTheme,
+  );
+
+  useEffect(() => {
+    applyAppTheme(
+      activeThemeId,
+      themePreference,
+      systemPrefersDark,
+      customTheme,
+    );
+  }, [activeThemeId, themePreference, systemPrefersDark, customTheme]);
+
+  const handleSelectDefaultTheme = (next: ThemePreference) => {
+    setThemePreference(next);
+    setActiveThemeId("default");
+    window.localStorage.setItem(THEME_STORAGE_KEY, next);
+    saveActiveThemeId("default");
+  };
+
+  const handleSelectPredefinedTheme = (id: PredefinedThemeId) => {
+    setActiveThemeId(id);
+    saveActiveThemeId(id);
+  };
+
+  const handleSelectCustomTheme = () => {
+    const hasSavedCustom =
+      typeof window !== "undefined" &&
+      Boolean(window.localStorage.getItem(CUSTOM_THEME_STORAGE_KEY));
+    if (!hasSavedCustom) {
+      const seeded = customTokensFromTheme(activeThemeId, resolvedTone);
+      setCustomTheme(seeded);
+      saveCustomTheme(seeded);
+    }
+    setActiveThemeId("custom");
+    saveActiveThemeId("custom");
+  };
+
+  const handleUpdateCustomToken = (
+    key: keyof CustomThemeTokens,
+    value: string,
+    commit = false,
+  ) => {
+    setCustomTheme((prev) => {
+      const next = { ...prev, [key]: value };
+      saveCustomTheme(next);
+      return next;
+    });
+    if (commit && value) {
+      setRecentColors((prev) => recordRecentColor(value, prev));
+    }
+  };
+
+  const handleResetCustomTheme = () => {
+    const seeded = customTokensFromTheme("default", resolvedTone);
+    setCustomTheme(seeded);
+    saveCustomTheme(seeded);
+  };
+
+  const handleAutoContrastCustomTheme = () => {
+    setCustomTheme((prev) => {
+      const tone = inferToneFromBg(prev.bg);
+      const next: CustomThemeTokens = {
+        ...prev,
+        textPrimary: tone === "dark" ? "#F4F4F6" : "#0F172A",
+        textMuted: tone === "dark" ? "#94A3B8" : "#64748B",
+        border: tone === "dark" ? "#334155" : "#CBD5E1",
+      };
+      saveCustomTheme(next);
+      return next;
+    });
+  };
 
   const loadProfile = async (userId: string) => {
     if (loadedUserIdRef.current === userId) return;
@@ -120,6 +243,12 @@ export function App() {
     };
   }, []);
 
+  // Stream Electron + renderer logs to Supabase `logs` table (errors prioritized directly into `error_logs`)
+  useEffect(() => {
+    if (!profile?.id) return;
+    return startSupabaseLogSync(profile.id);
+  }, [profile?.id]);
+
   // Auto-lock on window minimize or close-to-tray
   useEffect(() => {
     const unsub = window.electronAPI?.onLockRequested?.(() => {
@@ -169,9 +298,9 @@ export function App() {
 
     if (profileLoading) {
       return (
-        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-black text-white">
-          <Loader2 className="size-5 animate-spin text-[#FF6A00]" />
-          <p className="font-mono text-xs tracking-widest uppercase text-zinc-400">
+        <div className="pt-themed-app flex min-h-screen flex-col items-center justify-center gap-3 bg-[var(--pt-bg)] text-[color:var(--pt-text)]">
+          <Loader2 className="size-5 animate-spin text-[color:var(--pt-accent)]" />
+          <p className="font-mono text-xs tracking-widest uppercase text-[color:var(--pt-text-muted)]">
             Loading Operator Profile...
           </p>
         </div>
@@ -237,9 +366,9 @@ export function App() {
 
     if (dashboardLoading) {
       return (
-        <div className="flex min-h-screen flex-col items-center justify-center gap-3 bg-black text-white">
-          <Loader2 className="size-5 animate-spin text-[#FF6A00]" />
-          <p className="font-mono text-xs uppercase tracking-widest text-zinc-400">
+        <div className="pt-themed-app flex min-h-screen flex-col items-center justify-center gap-3 bg-[var(--pt-bg)] text-[color:var(--pt-text)]">
+          <Loader2 className="size-5 animate-spin text-[color:var(--pt-accent)]" />
+          <p className="font-mono text-xs uppercase tracking-widest text-[color:var(--pt-text-muted)]">
             Loading Dashboard...
           </p>
         </div>
@@ -259,9 +388,22 @@ export function App() {
             onManageGames={() => setEditingApps(true)}
           />
         ) : activeTab === "recordings" ? (
-          <RecordingsPage profile={profile} />
+          <RecordingsPage profile={profile} themeTone={resolvedTone} />
         ) : activeTab === "settings" ? (
-          <SettingsPage onManageGames={() => setEditingApps(true)} />
+          <SettingsPage
+            onManageGames={() => setEditingApps(true)}
+            activeThemeId={activeThemeId}
+            themePreference={themePreference}
+            resolvedTone={resolvedTone}
+            customTheme={customTheme}
+            recentColors={recentColors}
+            onSelectDefaultTheme={handleSelectDefaultTheme}
+            onSelectPredefinedTheme={handleSelectPredefinedTheme}
+            onSelectCustomTheme={handleSelectCustomTheme}
+            onUpdateCustomToken={handleUpdateCustomToken}
+            onResetCustomTheme={handleResetCustomTheme}
+            onAutoContrastCustomTheme={handleAutoContrastCustomTheme}
+          />
         ) : (
           <AboutPage profile={profile} />
         )}
@@ -270,7 +412,7 @@ export function App() {
   };
 
   return (
-    <div className="min-h-screen bg-black">
+    <div className="min-h-screen bg-[var(--pt-bg)]">
       {showPreloader ? (
         <PlayTracePreloader onDone={() => setShowPreloader(false)} />
       ) : session ? (

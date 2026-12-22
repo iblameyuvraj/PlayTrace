@@ -116,6 +116,28 @@ export interface NetworkSignalInfo {
   label: "Excellent" | "Good" | "Fair" | "Weak" | "Offline";
 }
 
+export interface LogErrorPayload {
+  severity: "high" | "critical";
+  tag: string;
+  message: string;
+  code: string | null;
+  stack: string | null;
+  context: Record<string, unknown>;
+  captured_at: string;
+}
+
+export interface LogEntry {
+  id: string;
+  level: "info" | "warn" | "error" | "success" | "debug";
+  tag: string;
+  tagColor: string;
+  message: string;
+  meta: Record<string, unknown>;
+  error_logs: LogErrorPayload | null;
+  priority: number;
+  createdAt: string;
+}
+
 declare global {
   const __APP_VERSION__: string;
 
@@ -154,6 +176,20 @@ declare global {
         enabled: boolean,
       ) => Promise<{ enabled: boolean; isPackaged: boolean }>;
       checkNetworkSignal: () => Promise<NetworkSignalInfo>;
+      listLogs: (opts?: {
+        limit?: number;
+        level?: string | null;
+        tag?: string | null;
+      }) => Promise<{ items: LogEntry[]; logFilePath: string }>;
+      writeLog: (payload: {
+        level?: LogEntry["level"];
+        tag: string;
+        message: string;
+        meta?: Record<string, unknown>;
+      }) => Promise<LogEntry | null>;
+      clearLogs: () => Promise<{ ok: boolean }>;
+      openLogsFolder: () => Promise<void>;
+      onLogEntry: (callback: (entry: LogEntry) => void) => () => void;
       getOverlayEnabled: () => Promise<boolean>;
       setOverlayEnabled: (enabled: boolean) => Promise<boolean>;
       setOverlayExpanded: (expanded: boolean) => Promise<boolean>;

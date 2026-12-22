@@ -23,6 +23,7 @@ const {
   pickCustomApp,
   resolveAppIcons,
 } = require("./appsDiscovery.cjs");
+const { PlayTraceLogger } = require("./logger.cjs");
 const { PlayTraceRecorder } = require("./recorder.cjs");
 const { ForegroundWatcher } = require("./watcher.cjs");
 const { UploadCoordinator } = require("./uploader.cjs");
@@ -248,6 +249,7 @@ function listLocalRecordings() {
 let recorder = null;
 let watcher = null;
 let uploader = null;
+let logger = null;
 let statusBroadcastTimer = null;
 
 function buildCombinedStatus() {
@@ -569,6 +571,19 @@ function createTray() {
 }
 
 function initCaptureSubsystem() {
+  logger = new PlayTraceLogger({
+    userDataDir: app.getPath("userData"),
+    onEntry: (entry) => {
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("logs:entry", entry);
+      }
+    },
+  });
+
+  logger.info("SYSTEM", `PlayTrace agent booted (${process.platform} ${process.arch})`, {
+    version: app.getVersion(),
+  });
+
   uploader = new UploadCoordinator({
     getBufferRoot,
     shouldPause: () =>
@@ -578,6 +593,7 @@ function initCaptureSubsystem() {
   recorder = new PlayTraceRecorder({
     userDataDir: app.getPath("userData"),
     getBufferRoot,
+    logger,
     onStatusChange: () => broadcastStatus(),
   });
 
@@ -596,17 +612,26 @@ function initCaptureSubsystem() {
     },
     onGameReady: ({ app: matchedApp, hwnd }) => {
       if (recorder.proc || recorder.isStarting) return;
+      logger.info("WATCHER", `Detected focused app: ${matchedApp.name}`, {
+        gameName: matchedApp.name,
+        gameId: matchedApp.id,
+        executable: matchedApp.executable,
+      });
       recorder.startRecording({
         app: matchedApp,
         hwnd,
         isManualTest: false,
       });
     },
-    onFocusLostTimeout: () => {
+    onFocusLostTimeout: (info) => {
       if (
         (recorder.proc || recorder.isStarting) &&
         !recorder.activeSession?.isManualTest
       ) {
+        logger.info(
+          "WATCHER",
+          `Stopping capture (${info?.reason || "focus_lost"}): ${info?.app?.name || "session"}`,
+        );
         recorder.stopRecording();
       }
     },
@@ -616,6 +641,7 @@ function initCaptureSubsystem() {
   const cachedApps = loadCachedSelectedApps();
   if (cachedApps.length > 0) {
     watcher.setSelectedApps(cachedApps);
+    logger.info("WATCHER", `Armed watcher with ${cachedApps.length} cached app(s)`);
   }
 
   watcher.start();
@@ -626,7 +652,7 @@ function initCaptureSubsystem() {
   // Recover any playable leftover chunks from previous crash/shutdown
   recorder.recoverLeftoverChunks().then((count) => {
     if (count > 0) {
-      console.log(`[PlayTrace] Recovered ${count} leftover chunk(s) on startup.`);
+      logger.success("RECORDER", `Recovered ${count} leftover chunk(s) on startup.`);
       broadcastStatus();
     }
   });
@@ -652,7 +678,30 @@ ipcMain.handle("apps:resolveIcons", async (_e, targets) => await resolveAppIcons
 ipcMain.handle("apps:syncSelected", async (_e, apps) => {
   saveCachedSelectedApps(apps);
   watcher?.setSelectedApps(apps);
-  return { ok: true, count: Array.isArray(apps) ? apps.length : 0 };
+  const count = Array.isArray(apps) ? apps.length : 0;
+  logger?.info("WATCHER", `Synced ${count} whitelisted app(s)`);
+  return { ok: true, count };
+});
+ipcMain.handle("logs:list", async (_e, opts) => ({
+  items: logger ? logger.list(opts || {}) : [],
+  logFilePath: logger ? logger.getLogFilePath() : "",
+}));
+ipcMain.handle("logs:write", async (_e, payload) => {
+  if (!logger) return null;
+  return logger.log(payload || {});
+});
+ipcMain.handle("logs:clear", async () => {
+  if (!logger) return { ok: true };
+  const res = logger.clear();
+  logger.info("SYSTEM", "Local log history cleared by operator");
+  return res;
+});
+ipcMain.handle("logs:openFolder", async () => {
+  if (!logger) return;
+  const dir = path.dirname(logger.getLogFilePath());
+  if (fs.existsSync(dir)) {
+    await shell.openPath(dir);
+  }
 });
 ipcMain.handle("recordings:list", async () => listLocalRecordings());
 ipcMain.handle("recordings:openFolder", async (_e, targetPath) => {
