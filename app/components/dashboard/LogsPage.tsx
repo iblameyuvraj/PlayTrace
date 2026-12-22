@@ -41,7 +41,8 @@ export function LogsPage({ onBack }: LogsPageProps) {
   const loadLogs = async () => {
     setLoading(true);
     try {
-      const rows = await window.electronAPI?.listLogs?.({ limit: 500 });
+      const res = await window.electronAPI?.listLogs?.({ limit: 500 });
+      const rows = Array.isArray(res) ? res : res?.items;
       if (Array.isArray(rows)) {
         setLogs([...rows].reverse());
       }

@@ -345,6 +345,26 @@ function buildFilterAndEncoderArgs({
         String(keyint),
       ];
       break;
+    case "h264_mf":
+      filterChain =
+        captureMode === "ddagrab"
+          ? `${sourceFilter},hwdownload,format=bgra,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,format=nv12,fps=${fps}[v]`
+          : `${sourceFilter},hwdownload,format=bgra,format=nv12,fps=${fps}[v]`;
+      encoderArgs = [
+        "-c:v",
+        "h264_mf",
+        "-rate_control",
+        "cbr",
+        "-b:v",
+        `${bitrateKbps}k`,
+        "-maxrate",
+        `${maxrateKbps}k`,
+        "-bufsize",
+        `${bufsizeKbps}k`,
+        "-g",
+        String(keyint),
+      ];
+      break;
     default:
       throw new Error(`Unsupported encoder: ${encoder}`);
   }
@@ -516,59 +536,168 @@ class PlayTraceRecorder {
     this.emitStatus();
 
     const isMac = process.platform === "darwin";
-    const candidates = isMac
+    const hwCandidates = isMac
       ? ["h264_videotoolbox"]
-      : ["h264_nvenc", "h264_amf", "h264_qsv"];
-    if (this.settings.allowSoftwareFallback) {
-      candidates.push("libx264");
-    }
+      : ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"];
 
     const macScreenIdx = isMac
       ? await detectMacScreenDeviceIndex(ff.ffmpegPath, 0)
       : null;
 
     const attempts = [];
-    for (const encoder of candidates) {
-      let allowDisplayBorder = true;
-      let ok = await this.runEncoderProbe(ff.ffmpegPath, encoder, macScreenIdx, true);
-      if (!ok && !isMac) {
-        // Older Windows 10 builds can reject gfxcapture display_border=false
-        allowDisplayBorder = false;
-        ok = await this.runEncoderProbe(ff.ffmpegPath, encoder, macScreenIdx, false);
+    const finishProbeSuccess = ({
+      encoder,
+      captureMode,
+      allowDisplayBorder,
+    }) => {
+      const result = {
+        ok: true,
+        encoder,
+        captureMode,
+        allowDisplayBorder,
+        macScreenIdx,
+        ffmpegVersion: ff.version,
+        ffmpegSha256: ff.ffmpegSha256,
+        gpuFingerprint,
+        probedAt: new Date().toISOString(),
+        attempts,
+      };
+      this.saveEncoderCache(result);
+      this.lastError = null;
+      this.alert = null;
+      this.logger?.success("FFMPEG", `Encoder probe selected: ${encoder}`, {
+        encoder,
+        captureMode: result.captureMode,
+        allowDisplayBorder,
+        ffmpegVersion: ff.version,
+      });
+      if (this.state === "probing") this.state = "idle";
+      this.emitStatus();
+      return result;
+    };
+
+    const tryProbe = async ({ encoder, captureMode, allowDisplayBorder }) => {
+      const res = await this.runEncoderProbe(
+        ff.ffmpegPath,
+        encoder,
+        macScreenIdx,
+        allowDisplayBorder,
+        captureMode,
+      );
+      attempts.push({
+        encoder,
+        captureMode,
+        allowDisplayBorder,
+        ok: res.ok,
+        ...(res.stderr ? { error: res.stderr } : {}),
+      });
+      return res.ok;
+    };
+
+    if (isMac) {
+      for (const encoder of hwCandidates) {
+        if (
+          await tryProbe({
+            encoder,
+            captureMode: "avfoundation",
+            allowDisplayBorder: true,
+          })
+        ) {
+          return finishProbeSuccess({
+            encoder,
+            captureMode: "avfoundation",
+            allowDisplayBorder: true,
+          });
+        }
       }
-      attempts.push({ encoder, allowDisplayBorder, ok });
-      if (ok) {
-        const result = {
-          ok: true,
-          encoder,
-          captureMode: isMac ? "avfoundation" : "gfxcapture",
-          allowDisplayBorder,
-          macScreenIdx,
-          ffmpegVersion: ff.version,
-          ffmpegSha256: ff.ffmpegSha256,
-          gpuFingerprint,
-          probedAt: new Date().toISOString(),
-          attempts,
-        };
-        this.saveEncoderCache(result);
-        this.lastError = null;
-        this.alert = null;
-        this.logger?.success("FFMPEG", `Encoder probe selected: ${encoder}`, {
-          encoder,
-          captureMode: result.captureMode,
-          ffmpegVersion: ff.version,
-        });
-        if (this.state === "probing") this.state = "idle";
-        this.emitStatus();
-        return result;
+      if (this.settings.allowSoftwareFallback) {
+        if (
+          await tryProbe({
+            encoder: "libx264",
+            captureMode: "avfoundation",
+            allowDisplayBorder: true,
+          })
+        ) {
+          return finishProbeSuccess({
+            encoder: "libx264",
+            captureMode: "avfoundation",
+            allowDisplayBorder: true,
+          });
+        }
+      }
+    } else {
+      // 1. Hardware & MediaFoundation encoders with gfxcapture (Win11 borderless -> Win10 border fallback)
+      for (const encoder of hwCandidates) {
+        if (
+          await tryProbe({
+            encoder,
+            captureMode: "gfxcapture",
+            allowDisplayBorder: true,
+          })
+        ) {
+          return finishProbeSuccess({
+            encoder,
+            captureMode: "gfxcapture",
+            allowDisplayBorder: true,
+          });
+        }
+        if (
+          await tryProbe({
+            encoder,
+            captureMode: "gfxcapture",
+            allowDisplayBorder: false,
+          })
+        ) {
+          return finishProbeSuccess({
+            encoder,
+            captureMode: "gfxcapture",
+            allowDisplayBorder: false,
+          });
+        }
+      }
+
+      // 2. Fallback to ddagrab if gfxcapture WGC fails on all hardware encoders
+      for (const encoder of ["h264_nvenc", "h264_amf", "h264_qsv", "h264_mf"]) {
+        if (
+          await tryProbe({
+            encoder,
+            captureMode: "ddagrab",
+            allowDisplayBorder: false,
+          })
+        ) {
+          return finishProbeSuccess({
+            encoder,
+            captureMode: "ddagrab",
+            allowDisplayBorder: false,
+          });
+        }
+      }
+
+      // 3. Optional software fallback (or ddagrab libx264) when enabled
+      if (this.settings.allowSoftwareFallback) {
+        for (const captureMode of ["gfxcapture", "ddagrab"]) {
+          if (
+            await tryProbe({
+              encoder: "libx264",
+              captureMode,
+              allowDisplayBorder: false,
+            })
+          ) {
+            return finishProbeSuccess({
+              encoder: "libx264",
+              captureMode,
+              allowDisplayBorder: false,
+            });
+          }
+        }
       }
     }
 
     const error = isMac
       ? "macOS encoder probe failed. Grant Screen Recording access in System Settings -> Privacy & Security -> Screen Recording."
       : this.settings.allowSoftwareFallback
-        ? "No working encoder found (tried NVENC, AMF, QSV, libx264)."
-        : "No hardware GPU encoder passed probe (NVENC/AMF/QSV). Enable software fallback in Settings if needed.";
+        ? "No working encoder found (tried NVENC, AMF, QSV, MediaFoundation, libx264 across gfxcapture & ddagrab)."
+        : "No hardware GPU encoder passed probe (NVENC/AMF/QSV/MediaFoundation). Enable software fallback in Settings if needed.";
     this.lastError = error;
     this.logger?.error("FFMPEG", error, {
       critical: true,
@@ -586,7 +715,13 @@ class PlayTraceRecorder {
     };
   }
 
-  runEncoderProbe(ffmpegPath, encoder, macScreenIdx = null, allowDisplayBorder = true) {
+  runEncoderProbe(
+    ffmpegPath,
+    encoder,
+    macScreenIdx = null,
+    allowDisplayBorder = true,
+    captureMode = "gfxcapture",
+  ) {
     return new Promise((resolve) => {
       let args;
       if (process.platform === "darwin") {
@@ -615,7 +750,7 @@ class PlayTraceRecorder {
       } else {
         const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
           encoder,
-          captureMode: "gfxcapture",
+          captureMode,
           hwnd: null,
           monitorIdx: 0,
           width: 1280,
@@ -643,10 +778,12 @@ class PlayTraceRecorder {
       }
 
       let settled = false;
+      let stderrText = "";
       const done = (ok) => {
         if (settled) return;
         settled = true;
-        resolve(ok);
+        const cleaned = stderrText.trim().slice(-240);
+        resolve({ ok, stderr: ok ? "" : cleaned });
       };
 
       try {
@@ -654,24 +791,33 @@ class PlayTraceRecorder {
           windowsHide: true,
           stdio: ["ignore", "ignore", "pipe"],
         });
+        child.stderr?.on("data", (chunk) => {
+          stderrText += chunk.toString("utf8");
+          if (stderrText.length > 2048) {
+            stderrText = stderrText.slice(-2048);
+          }
+        });
         const timer = setTimeout(() => {
           try {
             child.kill("SIGKILL");
           } catch {
             // ignore
           }
+          stderrText += "\nProbe timed out after 8s.";
           done(false);
         }, 8000);
 
-        child.on("error", () => {
+        child.on("error", (err) => {
           clearTimeout(timer);
+          stderrText += `\n${err.message}`;
           done(false);
         });
         child.on("exit", (code) => {
           clearTimeout(timer);
           done(code === 0);
         });
-      } catch {
+      } catch (err) {
+        stderrText = err?.message || "spawn failed";
         done(false);
       }
     });
@@ -1019,7 +1165,11 @@ class PlayTraceRecorder {
       const segmentSec = this.settings.chunkMinutes * 60;
 
       const isMac = process.platform === "darwin";
-      const resolvedCaptureMode = isMac ? "avfoundation" : captureMode;
+      const resolvedCaptureMode = isMac
+        ? "avfoundation"
+        : captureMode === "gfxcapture" && probe.captureMode === "ddagrab"
+          ? "ddagrab"
+          : captureMode;
 
       const root = this.getBufferRoot();
       const recDir = path.join(root, "recording");
