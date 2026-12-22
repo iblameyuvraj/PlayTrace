@@ -6,14 +6,18 @@ create table if not exists public.profiles (
   email text,
   cyber_cafe_name text not null,
   mobile_number text not null,
-  pin text,
+  master_pin text,
+  user_pin text,
   location jsonb not null default '{}'::jsonb,
   system_info jsonb not null default '{}'::jsonb,
   selected_apps jsonb not null default '[]'::jsonb,
   tos_accepted boolean not null default false,
   tos_accepted_at timestamptz,
   created_at timestamptz not null default now(),
-  updated_at timestamptz not null default now()
+  updated_at timestamptz not null default now(),
+  constraint chk_profiles_pins_distinct check (
+    user_pin is null or master_pin is null or user_pin <> master_pin
+  )
 );
 
 create or replace function public.set_profiles_updated_at()
@@ -53,9 +57,36 @@ create policy "Users can update own profile"
   using (auth.uid() = id)
   with check (auth.uid() = id);
 
--- Safe migration if table was created earlier
+-- Safe migration if table was created earlier (migrates old `pin` -> `master_pin`)
 alter table public.profiles
   add column if not exists selected_apps jsonb not null default '[]'::jsonb;
 
+do $$
+begin
+  if exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'profiles' and column_name = 'pin'
+  ) and not exists (
+    select 1 from information_schema.columns
+    where table_schema = 'public' and table_name = 'profiles' and column_name = 'master_pin'
+  ) then
+    alter table public.profiles rename column pin to master_pin;
+  end if;
+end $$;
+
 alter table public.profiles
-  add column if not exists pin text;
+  add column if not exists master_pin text,
+  add column if not exists user_pin text;
+
+update public.profiles
+  set user_pin = null
+  where user_pin is not null
+    and master_pin is not null
+    and user_pin = master_pin;
+
+alter table public.profiles
+  drop constraint if exists chk_profiles_pins_distinct;
+
+alter table public.profiles
+  add constraint chk_profiles_pins_distinct
+  check (user_pin is null or master_pin is null or user_pin <> master_pin);

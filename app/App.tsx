@@ -12,10 +12,15 @@ import {
 import { HomePage } from "@/components/dashboard/HomePage";
 import { RecordingsPage } from "@/components/dashboard/RecordingsPage";
 import { SettingsPage } from "@/components/dashboard/SettingsPage";
+import { StaffStatusView } from "@/components/dashboard/StaffStatusView";
 import { PlayTracePreloader } from "@/components/loading/PlayTracePreloader";
 import { ProfileOnboarding } from "@/components/profile/ProfileOnboarding";
 import { supabase } from "@/components/supabase/client";
-import { getProfile, type ProfileRecord } from "@/components/supabase/profiles";
+import {
+  getProfile,
+  type PinRole,
+  type ProfileRecord,
+} from "@/components/supabase/profiles";
 
 export function App() {
   const [showPreloader, setShowPreloader] = useState(true);
@@ -23,7 +28,7 @@ export function App() {
   const [session, setSession] = useState<Session | null>(null);
   const [profile, setProfile] = useState<ProfileRecord | null>(null);
   const [profileLoading, setProfileLoading] = useState(false);
-  const [pinUnlocked, setPinUnlocked] = useState(false);
+  const [unlockRole, setUnlockRole] = useState<PinRole | null>(null);
   const [editingApps, setEditingApps] = useState(false);
   const [activeTab, setActiveTab] = useState<DashboardTab>("home");
   const loadedUserIdRef = useRef<string | null>(null);
@@ -87,7 +92,7 @@ export function App() {
         loadedUserIdRef.current = null;
         setSession(null);
         setProfile(null);
-        setPinUnlocked(false);
+        setUnlockRole(null);
         setEditingApps(false);
         return;
       }
@@ -115,6 +120,50 @@ export function App() {
     };
   }, []);
 
+  // Auto-lock on window minimize or close-to-tray
+  useEffect(() => {
+    const unsub = window.electronAPI?.onLockRequested?.(() => {
+      setUnlockRole(null);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
+
+  // Auto-lock after 5 minutes of UI inactivity while unlocked
+  useEffect(() => {
+    if (!unlockRole) return;
+    const IDLE_LOCK_MS = 5 * 60 * 1000;
+    let timerId = window.setTimeout(() => setUnlockRole(null), IDLE_LOCK_MS);
+    let lastResetAt = Date.now();
+
+    const bumpActivity = () => {
+      const now = Date.now();
+      if (now - lastResetAt < 1000) return;
+      lastResetAt = now;
+      window.clearTimeout(timerId);
+      timerId = window.setTimeout(() => setUnlockRole(null), IDLE_LOCK_MS);
+    };
+
+    const events: (keyof WindowEventMap)[] = [
+      "mousemove",
+      "keydown",
+      "mousedown",
+      "touchstart",
+      "wheel",
+    ];
+    for (const ev of events) {
+      window.addEventListener(ev, bumpActivity, { passive: true });
+    }
+
+    return () => {
+      window.clearTimeout(timerId);
+      for (const ev of events) {
+        window.removeEventListener(ev, bumpActivity);
+      }
+    };
+  }, [unlockRole]);
+
   const renderAuthenticatedView = () => {
     if (!session) return null;
 
@@ -137,20 +186,30 @@ export function App() {
           existingProfile={profile}
           onCompleted={(saved) => {
             setProfile(saved);
-            setPinUnlocked(true);
+            setUnlockRole("master");
           }}
         />
       );
     }
 
-    if (!pinUnlocked) {
+    if (!unlockRole) {
       return (
         <PinLockScreen
           profile={profile}
-          onUnlocked={(updated) => {
+          userEmail={session.user.email ?? null}
+          onUnlocked={(role, updated) => {
             if (updated) setProfile(updated);
-            setPinUnlocked(true);
+            setUnlockRole(role);
           }}
+        />
+      );
+    }
+
+    if (unlockRole === "user") {
+      return (
+        <StaffStatusView
+          profile={profile}
+          onLockApp={() => setUnlockRole(null)}
         />
       );
     }
@@ -192,7 +251,7 @@ export function App() {
         activeTab={activeTab}
         onTabChange={setActiveTab}
         cafeName={profile.cyber_cafe_name}
-        onLockApp={() => setPinUnlocked(false)}
+        onLockApp={() => setUnlockRole(null)}
       >
         {activeTab === "home" ? (
           <HomePage
@@ -202,12 +261,7 @@ export function App() {
         ) : activeTab === "recordings" ? (
           <RecordingsPage profile={profile} />
         ) : activeTab === "settings" ? (
-          <SettingsPage
-            profile={profile}
-            onProfileUpdated={setProfile}
-            onLockApp={() => setPinUnlocked(false)}
-            onManageGames={() => setEditingApps(true)}
-          />
+          <SettingsPage onManageGames={() => setEditingApps(true)} />
         ) : (
           <AboutPage profile={profile} />
         )}

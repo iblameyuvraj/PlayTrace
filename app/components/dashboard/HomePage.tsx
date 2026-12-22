@@ -16,6 +16,7 @@ import {
   UploadCloud,
 } from "lucide-react";
 import { collectSystemInfo, type SystemInfoPayload } from "@/lib/systemInfo";
+import { AppLogo } from "@/components/ui/AppLogo";
 import type { ProfileRecord } from "@/components/supabase/profiles";
 import type { RecorderStatus } from "@/vite-env";
 
@@ -38,6 +39,7 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
   const [bufferDir, setBufferDir] = useState<string>("Initializing...");
   const [pendingCount, setPendingCount] = useState<number>(0);
   const [status, setStatus] = useState<RecorderStatus | null>(null);
+  const [appIconMap, setAppIconMap] = useState<Record<string, string>>({});
   const [actionBusy, setActionBusy] = useState(false);
   const [uiMessage, setUiMessage] = useState<string | null>(null);
 
@@ -85,6 +87,29 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
       unsub?.();
     };
   }, []);
+
+  useEffect(() => {
+    const apps = profile.selected_apps ?? [];
+    if (apps.length === 0 || !window.electronAPI?.resolveAppIcons) return;
+    let active = true;
+    window.electronAPI
+      .resolveAppIcons(
+        apps.map((a) => ({ id: a.id, name: a.name, path: a.path })),
+      )
+      .then((resolved) => {
+        if (!active || !resolved) return;
+        const normalized: Record<string, string> = {};
+        for (const [k, v] of Object.entries(resolved)) {
+          normalized[k] = v;
+          normalized[k.toLowerCase()] = v;
+        }
+        setAppIconMap(normalized);
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [profile.selected_apps]);
 
   const handleProbeEncoder = async () => {
     if (!window.electronAPI?.probeEncoder) return;
@@ -332,13 +357,13 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
         />
       </div>
 
-      {/* Whitelisted Games */}
+      {/* Whitelisted Apps & Games */}
       <section className="rounded-2xl border border-white/[0.08] bg-[#0d0d11] p-5">
         <div className="mb-3.5 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <Gamepad2 className="size-4 text-[#FF6A00]" />
             <h2 className="text-sm font-semibold text-white">
-              Whitelisted Games ({selectedApps.length})
+              Whitelisted Apps &amp; Games ({selectedApps.length})
             </h2>
           </div>
           <span className="font-mono text-[11px] text-zinc-500">
@@ -349,18 +374,31 @@ export function HomePage({ profile, onManageGames }: HomePageProps) {
         </div>
 
         <div className="flex flex-wrap gap-2">
-          {selectedApps.map((app) => (
-            <div
-              key={app.id}
-              className="flex items-center gap-2 rounded-xl border border-white/[0.08] bg-[#141419] px-3 py-2"
-            >
-              <span className="inline-block size-1.5 rounded-full bg-[#FF6A00]" />
-              <span className="text-xs font-medium text-white">{app.name}</span>
-              <span className="font-mono text-[10px] text-zinc-500">
-                {app.executable}
-              </span>
-            </div>
-          ))}
+          {selectedApps.map((app) => {
+            const iconSrc =
+              appIconMap[app.id] ||
+              appIconMap[app.name.toLowerCase()] ||
+              appIconMap[app.path?.toLowerCase() || ""] ||
+              null;
+            return (
+              <div
+                key={app.id}
+                className="flex items-center gap-2.5 rounded-xl border border-white/[0.08] bg-[#141419] px-3 py-2"
+              >
+                <AppLogo
+                  name={app.name}
+                  src={iconSrc}
+                  className="size-6 rounded-md"
+                />
+                <span className="text-xs font-medium text-white">
+                  {app.name}
+                </span>
+                <span className="font-mono text-[10px] text-zinc-500">
+                  {app.executable}
+                </span>
+              </div>
+            );
+          })}
         </div>
       </section>
 

@@ -2,6 +2,8 @@ import { supabase } from "@/components/supabase/client";
 import type { LocationPayload } from "@/lib/location";
 import type { SystemInfoPayload } from "@/lib/systemInfo";
 
+export type PinRole = "master" | "user";
+
 export interface SelectedAppEntry {
   id: string;
   name: string;
@@ -16,7 +18,8 @@ export interface ProfileRecord {
   email: string | null;
   cyber_cafe_name: string;
   mobile_number: string;
-  pin?: string | null;
+  master_pin?: string | null;
+  user_pin?: string | null;
   location: LocationPayload;
   system_info: SystemInfoPayload;
   selected_apps: SelectedAppEntry[];
@@ -31,7 +34,8 @@ export interface UpsertProfileInput {
   email: string | null;
   cyber_cafe_name: string;
   mobile_number: string;
-  pin: string;
+  master_pin: string;
+  user_pin?: string | null;
   location: LocationPayload;
   system_info: SystemInfoPayload;
   tos_accepted: boolean;
@@ -70,13 +74,30 @@ export async function upsertProfile(
     return { ok: false, error: "Mobile number must be exactly 10 digits." };
   }
 
-  if (!isValidPin(payload.pin)) {
-    return { ok: false, error: "Security PIN must be 4 to 6 digits." };
+  const cleanMaster = payload.master_pin.trim();
+  const cleanUser = payload.user_pin?.trim() || null;
+
+  if (!isValidPin(cleanMaster)) {
+    return { ok: false, error: "Master PIN must be 4 to 6 digits." };
+  }
+
+  if (cleanUser && !isValidPin(cleanUser)) {
+    return { ok: false, error: "User PIN must be 4 to 6 digits." };
+  }
+
+  if (cleanUser && cleanUser === cleanMaster) {
+    return {
+      ok: false,
+      error: "User PIN cannot be the same as Master PIN.",
+    };
   }
 
   const { data, error } = await supabase
     .from("profiles")
-    .upsert(payload, { onConflict: "id" })
+    .upsert(
+      { ...payload, master_pin: cleanMaster, user_pin: cleanUser },
+      { onConflict: "id" },
+    )
     .select("*")
     .single();
 
@@ -90,7 +111,7 @@ export async function upsertProfile(
 export async function verifyProfilePin(
   userId: string,
   enteredPin: string,
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; role?: PinRole; error?: string }> {
   if (!supabase) {
     return { ok: false, error: "Supabase is not configured in .env." };
   }
@@ -102,7 +123,7 @@ export async function verifyProfilePin(
 
   const { data, error } = await supabase
     .from("profiles")
-    .select("pin")
+    .select("master_pin, user_pin")
     .eq("id", userId)
     .maybeSingle();
 
@@ -110,34 +131,81 @@ export async function verifyProfilePin(
     return { ok: false, error: error.message };
   }
 
-  const storedPin = typeof data?.pin === "string" ? data.pin.trim() : "";
-  if (!storedPin) {
+  const storedMaster =
+    typeof data?.master_pin === "string" ? data.master_pin.trim() : "";
+  const storedUser =
+    typeof data?.user_pin === "string" ? data.user_pin.trim() : "";
+
+  if (!storedMaster && !storedUser) {
     return { ok: false, error: "No PIN is configured for this profile yet." };
   }
 
-  if (storedPin !== cleanPin) {
-    return { ok: false, error: "Incorrect PIN. Access denied." };
+  if (storedMaster && storedMaster === cleanPin) {
+    return { ok: true, role: "master" };
   }
 
-  return { ok: true };
+  if (storedUser && storedUser === cleanPin) {
+    return { ok: true, role: "user" };
+  }
+
+  return { ok: false, error: "Incorrect PIN. Access denied." };
 }
 
-export async function updateProfilePin(
+export async function updateProfilePins(
   userId: string,
-  newPin: string,
+  pins: { master_pin?: string; user_pin?: string | null },
 ): Promise<{ ok: boolean; record?: ProfileRecord; error?: string }> {
   if (!supabase) {
     return { ok: false, error: "Supabase is not configured in .env." };
   }
 
-  const cleanPin = newPin.trim();
-  if (!isValidPin(cleanPin)) {
-    return { ok: false, error: "PIN must be 4 to 6 digits." };
+  const patch: Record<string, string | null> = {};
+
+  if (typeof pins.master_pin === "string") {
+    const cleanMaster = pins.master_pin.trim();
+    if (!isValidPin(cleanMaster)) {
+      return { ok: false, error: "Master PIN must be 4 to 6 digits." };
+    }
+    patch.master_pin = cleanMaster;
+  }
+
+  if (pins.user_pin !== undefined) {
+    const cleanUser = pins.user_pin?.trim() || null;
+    if (cleanUser && !isValidPin(cleanUser)) {
+      return { ok: false, error: "User PIN must be 4 to 6 digits." };
+    }
+    patch.user_pin = cleanUser;
+  }
+
+  // Ensure master_pin and user_pin remain distinct when both exist
+  if (patch.master_pin || patch.user_pin !== undefined) {
+    const { data: current } = await supabase
+      .from("profiles")
+      .select("master_pin, user_pin")
+      .eq("id", userId)
+      .maybeSingle();
+    const effectiveMaster = (
+      patch.master_pin ??
+      current?.master_pin ??
+      ""
+    ).trim();
+    const effectiveUser = (
+      patch.user_pin !== undefined
+        ? patch.user_pin ?? ""
+        : current?.user_pin ?? ""
+    ).trim();
+
+    if (effectiveMaster && effectiveUser && effectiveMaster === effectiveUser) {
+      return {
+        ok: false,
+        error: "User PIN must be different from Master PIN.",
+      };
+    }
   }
 
   const { data, error } = await supabase
     .from("profiles")
-    .update({ pin: cleanPin })
+    .update(patch)
     .eq("id", userId)
     .select("*")
     .single();

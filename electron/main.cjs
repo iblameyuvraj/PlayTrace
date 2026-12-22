@@ -14,6 +14,7 @@ const {
 const { execSync } = require("child_process");
 const crypto = require("crypto");
 const fs = require("fs");
+const https = require("https");
 const os = require("os");
 const path = require("path");
 
@@ -344,6 +345,46 @@ function saveOverlayPrefs() {
   }
 }
 
+function getAutoLaunchPrefsPath() {
+  return path.join(app.getPath("userData"), "autolaunch_prefs.json");
+}
+
+function loadAutoLaunchEnabled() {
+  try {
+    const p = getAutoLaunchPrefsPath();
+    if (!fs.existsSync(p)) return true; // Enabled by default for cyber-cafe PCs
+    const raw = JSON.parse(fs.readFileSync(p, "utf8"));
+    return typeof raw.enabled === "boolean" ? raw.enabled : true;
+  } catch {
+    return true;
+  }
+}
+
+function applyAutoLaunchSetting(enabled) {
+  const clean = Boolean(enabled);
+  try {
+    fs.writeFileSync(
+      getAutoLaunchPrefsPath(),
+      JSON.stringify({ enabled: clean }, null, 2),
+      "utf8",
+    );
+  } catch {
+    // ignore
+  }
+  if (app.isPackaged && (process.platform === "win32" || process.platform === "darwin")) {
+    try {
+      app.setLoginItemSettings({
+        openAtLogin: clean,
+        openAsHidden: true,
+        args: clean ? ["--background"] : [],
+      });
+    } catch {
+      // ignore OS restriction errors
+    }
+  }
+  return { enabled: clean, isPackaged: app.isPackaged };
+}
+
 function computeOverlayBounds() {
   const display = screen.getPrimaryDisplay();
   const { x: dx, y: dy, width: dw, height: dh } = display.bounds;
@@ -655,6 +696,60 @@ ipcMain.handle("window:showMain", async () => {
     mainWindow.focus();
   }
 });
+ipcMain.handle("app:getAutoLaunch", async () => ({
+  enabled: loadAutoLaunchEnabled(),
+  isPackaged: app.isPackaged,
+}));
+ipcMain.handle("app:setAutoLaunch", async (_e, enabled) =>
+  applyAutoLaunchSetting(enabled),
+);
+ipcMain.handle("network:checkSignal", async () => {
+  const probeUrl = (url) =>
+    new Promise((resolve) => {
+      const start = Date.now();
+      const req = https.request(
+        url,
+        { method: "HEAD", timeout: 3500 },
+        (res) => {
+          res.resume();
+          resolve({ ok: true, rttMs: Math.max(1, Date.now() - start) });
+        },
+      );
+      req.on("timeout", () => {
+        req.destroy();
+        resolve({ ok: false, rttMs: null });
+      });
+      req.on("error", () => {
+        resolve({ ok: false, rttMs: null });
+      });
+      req.end();
+    });
+
+  let probe = await probeUrl("https://www.google.com/generate_204");
+  if (!probe.ok) {
+    probe = await probeUrl("https://1.1.1.1/cdn-cgi/trace");
+  }
+
+  if (!probe.ok || probe.rttMs == null) {
+    return { online: false, rttMs: null, bars: 0, label: "Offline" };
+  }
+
+  const rttMs = probe.rttMs;
+  let bars = 1;
+  let label = "Weak";
+  if (rttMs <= 80) {
+    bars = 4;
+    label = "Excellent";
+  } else if (rttMs <= 180) {
+    bars = 3;
+    label = "Good";
+  } else if (rttMs <= 380) {
+    bars = 2;
+    label = "Fair";
+  }
+
+  return { online: true, rttMs, bars, label };
+});
 ipcMain.handle("overlay:getEnabled", async () => overlayEnabled);
 ipcMain.handle("overlay:setEnabled", async (_e, enabled) => {
   overlayEnabled = Boolean(enabled);
@@ -705,7 +800,7 @@ ipcMain.on("overlay:dragEnd", () => {
   saveOverlayPrefs();
 });
 
-function createWindow() {
+function createWindow({ startHidden = false } = {}) {
   mainWindow = new BrowserWindow({
     width: 1180,
     height: 780,
@@ -723,9 +818,33 @@ function createWindow() {
   });
 
   mainWindow.once("ready-to-show", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow && !mainWindow.isDestroyed() && !startHidden) {
       mainWindow.show();
       mainWindow.focus();
+    }
+  });
+
+  mainWindow.on("minimize", () => {
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send("app:lockRequested");
+    }
+  });
+
+  // Closing window (X) hides to Tray and locks UI instead of stopping capture
+  mainWindow.on("close", (event) => {
+    if (!isQuitting) {
+      event.preventDefault();
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send("app:lockRequested");
+        if (process.platform === "darwin" && mainWindow.isFullScreen()) {
+          mainWindow.once("leave-full-screen", () => {
+            if (mainWindow && !mainWindow.isDestroyed()) mainWindow.hide();
+          });
+          mainWindow.setFullScreen(false);
+        } else {
+          mainWindow.hide();
+        }
+      }
     }
   });
 
@@ -887,9 +1006,19 @@ app.whenReady().then(() => {
   );
 
   loadOverlayPrefs();
+  applyAutoLaunchSetting(loadAutoLaunchEnabled());
+
+  const loginState =
+    process.platform === "darwin" || process.platform === "win32"
+      ? app.getLoginItemSettings()
+      : {};
+  const startedInBackground =
+    process.argv.includes("--background") ||
+    Boolean(loginState?.wasOpenedAtLogin || loginState?.wasOpenedAsHidden);
+
   initCaptureSubsystem();
   createTray();
-  createWindow();
+  createWindow({ startHidden: startedInBackground });
   createOverlayWindow();
 
   screen.on("display-metrics-changed", () => {
@@ -897,7 +1026,13 @@ app.whenReady().then(() => {
   });
 
   app.on("activate", () => {
-    if (BrowserWindow.getAllWindows().length === 0) createWindow();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      if (mainWindow.isMinimized()) mainWindow.restore();
+      mainWindow.show();
+      mainWindow.focus();
+    } else if (BrowserWindow.getAllWindows().length === 0) {
+      createWindow();
+    }
   });
 });
 

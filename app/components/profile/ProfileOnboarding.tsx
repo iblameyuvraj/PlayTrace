@@ -6,7 +6,7 @@ import {
   type CSSProperties,
   type FormEvent,
 } from "react";
-import { ArrowLeft, Check, Eye, EyeOff, ShieldCheck } from "lucide-react";
+import { ArrowLeft, Check, Eye, EyeOff, LockKeyhole, ShieldCheck } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { ArrowFillButton } from "@/components/ui/ArrowFillButton";
 import {
@@ -35,7 +35,7 @@ interface ProfileOnboardingProps {
   onCompleted: (profile: ProfileRecord) => void;
 }
 
-type OnboardingStep = 1 | 2 | 3;
+type OnboardingStep = 1 | 2 | 3 | 4;
 
 interface ProfileDraft {
   step?: OnboardingStep;
@@ -66,7 +66,13 @@ export function ProfileOnboarding({
   const initialDraft = useRef<ProfileDraft | null>(readDraft(userId)).current;
 
   const [step, setStep] = useState<OnboardingStep>(
-    initialDraft?.step === 3 ? 3 : initialDraft?.step === 2 ? 2 : 1,
+    initialDraft?.step === 4
+      ? 4
+      : initialDraft?.step === 3
+        ? 3
+        : initialDraft?.step === 2
+          ? 2
+          : 1,
   );
 
   // Step 1: User / Center Details
@@ -82,8 +88,11 @@ export function ProfileOnboarding({
       .replace(/\D/g, "")
       .slice(-10),
   );
-  const [pin, setPin] = useState(
-    (existingProfile?.pin ?? "").replace(/\D/g, "").slice(0, 6),
+  const [masterPin, setMasterPin] = useState(
+    (existingProfile?.master_pin ?? "").replace(/\D/g, "").slice(0, 6),
+  );
+  const [userPin, setUserPin] = useState(
+    (existingProfile?.user_pin ?? "").replace(/\D/g, "").slice(0, 6),
   );
   const [showPin, setShowPin] = useState(false);
 
@@ -189,11 +198,6 @@ export function ProfileOnboarding({
       return;
     }
 
-    if (!isValidPin(pin)) {
-      setError("Please set a 4 to 6 digit security PIN to protect app access.");
-      return;
-    }
-
     setStep(2);
   };
 
@@ -221,6 +225,18 @@ export function ProfileOnboarding({
     setStep(3);
   };
 
+  const handleStep3Next = (e: FormEvent) => {
+    e.preventDefault();
+    setError(null);
+
+    if (!tosAccepted) {
+      setError("Please accept the Terms of Service to continue.");
+      return;
+    }
+
+    setStep(4);
+  };
+
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     setError(null);
@@ -232,6 +248,22 @@ export function ProfileOnboarding({
 
     if (!tosAccepted) {
       setError("Please accept the Terms of Service to continue.");
+      setStep(3);
+      return;
+    }
+
+    if (userPin.trim() && !isValidPin(userPin)) {
+      setError("User PIN must be 4 to 6 digits (or leave empty).");
+      return;
+    }
+
+    if (!isValidPin(masterPin)) {
+      setError("Please enter a 4 to 6 digit Master PIN.");
+      return;
+    }
+
+    if (userPin.trim() && userPin.trim() === masterPin.trim()) {
+      setError("User PIN and Master PIN must be different.");
       return;
     }
 
@@ -268,7 +300,8 @@ export function ProfileOnboarding({
       email: userEmail,
       cyber_cafe_name: cyberCafeName.trim(),
       mobile_number: mobileNumber.trim(),
-      pin: pin.trim(),
+      master_pin: masterPin.trim(),
+      user_pin: userPin.trim() || null,
       location: locationPayload,
       system_info: latestSystem,
       tos_accepted: true,
@@ -446,25 +479,70 @@ export function ProfileOnboarding({
 
             <div className="h-px flex-1 bg-white/10">
               <div
-                className={`h-full bg-[#FF6A00] transition-all duration-300 ${step === 3 ? "w-full" : "w-0"
+                className={`h-full bg-[#FF6A00] transition-all duration-300 ${step >= 3 ? "w-full" : "w-0"
+                  }`}
+              />
+            </div>
+
+            <button
+              type="button"
+              disabled={step < 3}
+              onClick={() => {
+                if (step >= 3) {
+                  setError(null);
+                  setStep(3);
+                }
+              }}
+              className={`flex items-center gap-1.5 text-left ${step >= 3 ? "cursor-pointer" : "cursor-default"
+                }`}
+            >
+              <span
+                className={`flex size-6 items-center justify-center rounded-full font-mono text-[11px] font-semibold transition ${step === 3
+                  ? "bg-[#FF6A00] text-white"
+                  : step > 3
+                    ? "bg-white text-black"
+                    : "border border-white/15 bg-[#141418] text-zinc-500"
+                  }`}
+              >
+                {step > 3 ? (
+                  <Check className="size-3.5" strokeWidth={2.5} />
+                ) : (
+                  "3"
+                )}
+              </span>
+              <span
+                className={`text-xs font-medium ${step === 3
+                  ? "text-white"
+                  : step > 3
+                    ? "text-zinc-400"
+                    : "text-zinc-500"
+                  }`}
+              >
+                TOS
+              </span>
+            </button>
+
+            <div className="h-px flex-1 bg-white/10">
+              <div
+                className={`h-full bg-[#FF6A00] transition-all duration-300 ${step === 4 ? "w-full" : "w-0"
                   }`}
               />
             </div>
 
             <div className="flex items-center gap-1.5">
               <span
-                className={`flex size-6 items-center justify-center rounded-full font-mono text-[11px] font-semibold transition ${step === 3
+                className={`flex size-6 items-center justify-center rounded-full font-mono text-[11px] font-semibold transition ${step === 4
                   ? "bg-[#FF6A00] text-white"
                   : "border border-white/15 bg-[#141418] text-zinc-500"
                   }`}
               >
-                3
+                4
               </span>
               <span
-                className={`text-xs font-medium ${step === 3 ? "text-white" : "text-zinc-500"
+                className={`text-xs font-medium ${step === 4 ? "text-white" : "text-zinc-500"
                   }`}
               >
-                TOS
+                PINs
               </span>
             </div>
           </div>
@@ -491,7 +569,7 @@ export function ProfileOnboarding({
                     User details.
                   </h1>
                   <p className="mt-1.5 text-[13.5px] text-zinc-400">
-                    Enter your cyber cafe name, contact number, and app lock PIN.
+                    Enter your cyber cafe name and contact number.
                   </p>
                 </div>
 
@@ -538,42 +616,6 @@ export function ProfileOnboarding({
                       className="ml-3 shrink-0 select-none text-[12px] font-medium text-zinc-300"
                     >
                       Mobile
-                    </label>
-                  </div>
-
-                  {/* Security PIN */}
-                  <div className="flex h-11 items-center rounded-lg border border-white/[0.08] bg-[#161619] px-3.5 transition focus-within:border-white/25">
-                    <input
-                      id="security-pin"
-                      type={showPin ? "text" : "password"}
-                      inputMode="numeric"
-                      maxLength={6}
-                      pattern="[0-9]{4,6}"
-                      required
-                      value={pin}
-                      onChange={(e) =>
-                        setPin(e.target.value.replace(/\D/g, "").slice(0, 6))
-                      }
-                      placeholder="4–6 digit PIN"
-                      className="min-w-0 flex-1 bg-transparent font-mono text-[13.5px] tracking-[0.2em] text-white placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPin((v) => !v)}
-                      aria-label={showPin ? "Hide PIN" : "Show PIN"}
-                      className="ml-2 text-zinc-400 transition hover:text-white cursor-pointer"
-                    >
-                      {showPin ? (
-                        <EyeOff className="size-3.5" />
-                      ) : (
-                        <Eye className="size-3.5" />
-                      )}
-                    </button>
-                    <label
-                      htmlFor="security-pin"
-                      className="ml-3 shrink-0 select-none text-[12px] font-medium text-zinc-300"
-                    >
-                      App PIN
                     </label>
                   </div>
                 </div>
@@ -728,14 +770,14 @@ export function ProfileOnboarding({
                   </div>
                 </div>
               </motion.form>
-            ) : (
+            ) : step === 3 ? (
               <motion.form
                 key="step-3"
                 initial={{ opacity: 0, x: 16 }}
                 animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 16 }}
+                exit={{ opacity: 0, x: -16 }}
                 transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
-                onSubmit={handleSubmit}
+                onSubmit={handleStep3Next}
                 className="space-y-4"
               >
                 <div>
@@ -838,7 +880,7 @@ export function ProfileOnboarding({
                   </div>
                 </label>
 
-                {/* Back + Final Save Row */}
+                {/* Back + Continue to Step 4 */}
                 <div className="flex items-center gap-3 pt-1">
                   <button
                     type="button"
@@ -856,7 +898,150 @@ export function ProfileOnboarding({
                     <ArrowFillButton
                       type="submit"
                       fullWidth
-                      btnText={saving ? "Saving..." : "Accept & Save Profile"}
+                      btnText="Continue"
+                      bgColor="#ffffff"
+                      textColor="#09090b"
+                      fillBgColor="#ff6a00"
+                      fillTextColor="#ffffff"
+                      hoverFillBgColor="#ff6a00"
+                      hoverFillTextColor="#ffffff"
+                      arrowColor="#ffffff"
+                      hoverArrowColor="#ffffff"
+                    />
+                  </div>
+                </div>
+              </motion.form>
+            ) : (
+              <motion.form
+                key="step-4"
+                initial={{ opacity: 0, x: 16 }}
+                animate={{ opacity: 1, x: 0 }}
+                exit={{ opacity: 0, x: 16 }}
+                transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
+                onSubmit={handleSubmit}
+                className="space-y-4"
+              >
+                <div>
+                  <div className="flex items-center gap-2.5">
+                    <LockKeyhole className="size-6 shrink-0 text-[#FF6A00]" />
+                    <h1 className="text-[28px] font-semibold leading-tight tracking-[-0.02em] text-white">
+                      Security PINs.
+                    </h1>
+                  </div>
+                  <p className="mt-1.5 text-[13.5px] text-zinc-400">
+                    Set a staff User PIN (status only) and your admin Master PIN.
+                  </p>
+                </div>
+
+                <div className="space-y-3.5 pt-2">
+                  {/* First: User PIN */}
+                  <div className="space-y-1.5">
+                    <div className="flex h-11 items-center rounded-lg border border-white/[0.08] bg-[#161619] px-3.5 transition focus-within:border-white/25">
+                      <input
+                        id="user-pin"
+                        type={showPin ? "text" : "password"}
+                        inputMode="numeric"
+                        maxLength={6}
+                        value={userPin}
+                        onChange={(e) =>
+                          setUserPin(
+                            e.target.value.replace(/\D/g, "").slice(0, 6),
+                          )
+                        }
+                        placeholder="Optional 4–6 digit staff PIN"
+                        className="min-w-0 flex-1 bg-transparent font-mono text-[13.5px] tracking-[0.2em] text-white placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowPin((v) => !v)}
+                        aria-label={showPin ? "Hide PINs" : "Show PINs"}
+                        className="ml-2 text-zinc-400 transition hover:text-white cursor-pointer"
+                      >
+                        {showPin ? (
+                          <EyeOff className="size-3.5" />
+                        ) : (
+                          <Eye className="size-3.5" />
+                        )}
+                      </button>
+                      <label
+                        htmlFor="user-pin"
+                        className="ml-3 shrink-0 select-none text-[12px] font-medium text-zinc-300"
+                      >
+                        User PIN
+                      </label>
+                    </div>
+                    <p className="px-1 text-[11px] text-zinc-500">
+                      Staff view only: shows queued uploads, signal strength &amp; remaining storage bar.
+                    </p>
+                  </div>
+
+                  {/* Second: Master PIN */}
+                  <div className="space-y-1.5">
+                    <div className="flex h-11 items-center rounded-lg border border-white/[0.08] bg-[#161619] px-3.5 transition focus-within:border-white/25">
+                      <input
+                        id="master-pin"
+                        type={showPin ? "text" : "password"}
+                        inputMode="numeric"
+                        maxLength={6}
+                        pattern="[0-9]{4,6}"
+                        required
+                        value={masterPin}
+                        onChange={(e) =>
+                          setMasterPin(
+                            e.target.value.replace(/\D/g, "").slice(0, 6),
+                          )
+                        }
+                        placeholder="Required 4–6 digit owner PIN"
+                        className="min-w-0 flex-1 bg-transparent font-mono text-[13.5px] tracking-[0.2em] text-white placeholder:tracking-normal placeholder:font-sans placeholder:text-zinc-500 focus:outline-none"
+                      />
+                      <label
+                        htmlFor="master-pin"
+                        className="ml-3 shrink-0 select-none text-[12px] font-medium text-[#FF6A00]"
+                      >
+                        Master PIN
+                      </label>
+                    </div>
+                    <p className="px-1 text-[11px] text-zinc-500">
+                      Full admin access: manage games, recordings, settings &amp; PINs.
+                    </p>
+                  </div>
+
+                  {userPin.trim() &&
+                  masterPin.trim() &&
+                  userPin.trim() === masterPin.trim() ? (
+                    <p className="rounded-lg border border-red-500/35 bg-red-500/10 px-3 py-2 text-xs text-red-200">
+                      User PIN and Master PIN cannot be the same.
+                    </p>
+                  ) : null}
+                </div>
+
+                {/* Back + Final Save Row */}
+                <div className="flex items-center gap-3 pt-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setStep(3);
+                    }}
+                    className="inline-flex h-11 shrink-0 items-center gap-1.5 rounded-full border border-white/15 bg-[#161619] px-4 text-xs font-medium text-zinc-300 transition hover:border-white/30 hover:text-white cursor-pointer"
+                  >
+                    <ArrowLeft className="size-3.5" />
+                    <span>Back</span>
+                  </button>
+
+                  <div className="flex-1">
+                    <ArrowFillButton
+                      type="submit"
+                      fullWidth
+                      disabled={
+                        saving ||
+                        Boolean(
+                          userPin.trim() &&
+                            masterPin.trim() &&
+                            userPin.trim() === masterPin.trim(),
+                        )
+                      }
+                      btnText={saving ? "Saving..." : "Save Profile"}
                       loading={saving}
                       bgColor="#ffffff"
                       textColor="#09090b"

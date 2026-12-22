@@ -22,6 +22,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
   startTestRecording: () => ipcRenderer.invoke("recorder:startTest"),
   stopRecording: () => ipcRenderer.invoke("recorder:stop"),
   showMainWindow: () => ipcRenderer.invoke("window:showMain"),
+  getAutoLaunch: () => ipcRenderer.invoke("app:getAutoLaunch"),
+  setAutoLaunch: (enabled) =>
+    ipcRenderer.invoke("app:setAutoLaunch", Boolean(enabled)),
+  checkNetworkSignal: () => ipcRenderer.invoke("network:checkSignal"),
   getOverlayEnabled: () => ipcRenderer.invoke("overlay:getEnabled"),
   setOverlayEnabled: (enabled) =>
     ipcRenderer.invoke("overlay:setEnabled", Boolean(enabled)),
@@ -39,5 +43,10 @@ contextBridge.exposeInMainWorld("electronAPI", {
     const handler = (_event, status) => callback(status);
     ipcRenderer.on("recorder:status", handler);
     return () => ipcRenderer.removeListener("recorder:status", handler);
+  },
+  onLockRequested: (callback) => {
+    const handler = () => callback();
+    ipcRenderer.on("app:lockRequested", handler);
+    return () => ipcRenderer.removeListener("app:lockRequested", handler);
   },
 });

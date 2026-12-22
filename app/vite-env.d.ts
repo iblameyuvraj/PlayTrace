@@ -109,6 +109,13 @@ export interface AppIconTarget {
   path?: string;
 }
 
+export interface NetworkSignalInfo {
+  online: boolean;
+  rttMs: number | null;
+  bars: number;
+  label: "Excellent" | "Good" | "Fair" | "Weak" | "Offline";
+}
+
 declare global {
   const __APP_VERSION__: string;
 
@@ -142,6 +149,11 @@ declare global {
       startTestRecording: () => Promise<{ ok: boolean; error?: string }>;
       stopRecording: () => Promise<{ ok: boolean }>;
       showMainWindow: () => Promise<void>;
+      getAutoLaunch: () => Promise<{ enabled: boolean; isPackaged: boolean }>;
+      setAutoLaunch: (
+        enabled: boolean,
+      ) => Promise<{ enabled: boolean; isPackaged: boolean }>;
+      checkNetworkSignal: () => Promise<NetworkSignalInfo>;
       getOverlayEnabled: () => Promise<boolean>;
       setOverlayEnabled: (enabled: boolean) => Promise<boolean>;
       setOverlayExpanded: (expanded: boolean) => Promise<boolean>;
@@ -154,6 +166,7 @@ declare global {
       onRecorderStatus: (
         callback: (status: RecorderStatus) => void,
       ) => () => void;
+      onLockRequested: (callback: () => void) => () => void;
     };
   }
 }
