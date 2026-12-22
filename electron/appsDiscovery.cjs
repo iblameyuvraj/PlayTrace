@@ -198,6 +198,20 @@ const KNOWN_GAME_KEYWORDS = [
   "deadlock",
   "marvel rivals",
   "delta force",
+  "bluestacks",
+  "ldplayer",
+  "gameloop",
+  "mumu",
+  "nox",
+  "ppsspp",
+  "retroarch",
+  "rpcs3",
+  "pcsx2",
+  "dolphin",
+  "ryujinx",
+  "yuzu",
+  "citra",
+  "openemu",
 ];
 
 const LAUNCHER_KEYWORDS = [

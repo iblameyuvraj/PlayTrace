@@ -239,6 +239,7 @@ function buildFilterAndEncoderArgs({
   height,
   fps,
   bitrateKbps,
+  allowDisplayBorder = true,
 }) {
   const keyint = fps * 2;
   const maxrateKbps = bitrateKbps;
@@ -251,7 +252,8 @@ function buildFilterAndEncoderArgs({
     const target = hwnd
       ? `hwnd=${hwnd}`
       : `monitor_idx=${monitorIdx}`;
-    sourceFilter = `gfxcapture=${target}:max_framerate=${fps}:width=${width}:height=${height}:resize_mode=scale_aspect:display_border=false`;
+    const borderOpt = allowDisplayBorder ? ":display_border=false" : "";
+    sourceFilter = `gfxcapture=${target}:max_framerate=${fps}:width=${width}:height=${height}:resize_mode=scale_aspect${borderOpt}`;
   }
 
   let filterChain;
@@ -259,7 +261,10 @@ function buildFilterAndEncoderArgs({
 
   switch (encoder) {
     case "h264_nvenc":
-      filterChain = `${sourceFilter},fps=${fps}[v]`;
+      filterChain =
+        captureMode === "ddagrab"
+          ? `${sourceFilter},hwdownload,format=bgra,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,fps=${fps}[v]`
+          : `${sourceFilter},fps=${fps}[v]`;
       encoderArgs = [
         "-c:v",
         "h264_nvenc",
@@ -276,7 +281,10 @@ function buildFilterAndEncoderArgs({
       ];
       break;
     case "h264_amf":
-      filterChain = `${sourceFilter},fps=${fps}[v]`;
+      filterChain =
+        captureMode === "ddagrab"
+          ? `${sourceFilter},hwdownload,format=bgra,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,fps=${fps}[v]`
+          : `${sourceFilter},fps=${fps}[v]`;
       encoderArgs = [
         "-c:v",
         "h264_amf",
@@ -298,7 +306,10 @@ function buildFilterAndEncoderArgs({
       break;
     case "h264_qsv":
       // Phase 0 verified on Intel UHD Graphics: d3d11 -> hwmap=derive_device=qsv,format=qsv
-      filterChain = `${sourceFilter},fps=${fps},hwmap=derive_device=qsv,format=qsv[v]`;
+      filterChain =
+        captureMode === "ddagrab"
+          ? `${sourceFilter},hwdownload,format=bgra,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,format=nv12,hwupload=extra_hw_frames=64,fps=${fps}[v]`
+          : `${sourceFilter},fps=${fps},hwmap=derive_device=qsv,format=qsv[v]`;
       encoderArgs = [
         "-c:v",
         "h264_qsv",
@@ -313,7 +324,10 @@ function buildFilterAndEncoderArgs({
       ];
       break;
     case "libx264":
-      filterChain = `${sourceFilter},hwdownload,format=bgra,format=yuv420p,fps=${fps}[v]`;
+      filterChain =
+        captureMode === "ddagrab"
+          ? `${sourceFilter},hwdownload,format=bgra,scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,format=yuv420p,fps=${fps}[v]`
+          : `${sourceFilter},hwdownload,format=bgra,format=yuv420p,fps=${fps}[v]`;
       encoderArgs = [
         "-c:v",
         "libx264",
@@ -339,9 +353,10 @@ function buildFilterAndEncoderArgs({
 }
 
 class PlayTraceRecorder {
-  constructor({ userDataDir, getBufferRoot, logger, onStatusChange }) {
+  constructor({ userDataDir, getBufferRoot, getFreshHwnd, logger, onStatusChange }) {
     this.userDataDir = userDataDir;
     this.getBufferRoot = getBufferRoot;
+    this.getFreshHwnd = getFreshHwnd || null;
     this.logger = logger || null;
     this.onStatusChange = onStatusChange;
 
@@ -358,6 +373,7 @@ class PlayTraceRecorder {
     this.exitPromise = null;
     this.segmentBuffer = "";
     this.stderrBuffer = "";
+    this.stderrRecentLines = [];
     this.lastError = null;
     this.alert = null;
     this.lowerProfileHint = false;
@@ -513,13 +529,20 @@ class PlayTraceRecorder {
 
     const attempts = [];
     for (const encoder of candidates) {
-      const ok = await this.runEncoderProbe(ff.ffmpegPath, encoder, macScreenIdx);
-      attempts.push({ encoder, ok });
+      let allowDisplayBorder = true;
+      let ok = await this.runEncoderProbe(ff.ffmpegPath, encoder, macScreenIdx, true);
+      if (!ok && !isMac) {
+        // Older Windows 10 builds can reject gfxcapture display_border=false
+        allowDisplayBorder = false;
+        ok = await this.runEncoderProbe(ff.ffmpegPath, encoder, macScreenIdx, false);
+      }
+      attempts.push({ encoder, allowDisplayBorder, ok });
       if (ok) {
         const result = {
           ok: true,
           encoder,
           captureMode: isMac ? "avfoundation" : "gfxcapture",
+          allowDisplayBorder,
           macScreenIdx,
           ffmpegVersion: ff.version,
           ffmpegSha256: ff.ffmpegSha256,
@@ -563,7 +586,7 @@ class PlayTraceRecorder {
     };
   }
 
-  runEncoderProbe(ffmpegPath, encoder, macScreenIdx = null) {
+  runEncoderProbe(ffmpegPath, encoder, macScreenIdx = null, allowDisplayBorder = true) {
     return new Promise((resolve) => {
       let args;
       if (process.platform === "darwin") {
@@ -599,6 +622,7 @@ class PlayTraceRecorder {
           height: 720,
           fps: 30,
           bitrateKbps: 3000,
+          allowDisplayBorder,
         });
 
         args = [
@@ -943,6 +967,8 @@ class PlayTraceRecorder {
     monitorIdx = 0,
     isManualTest = false,
     captureMode = "gfxcapture",
+    allowDisplayBorder = null,
+    fallbackAttempt = 0,
   }) {
     if (this.proc || this.isStarting) {
       return { ok: false, error: "Recording is already running." };
@@ -1023,6 +1049,10 @@ class PlayTraceRecorder {
         });
         captureSetupArgs = [...inputArgs, ...vfArgs, ...encoderArgs];
       } else {
+        const resolvedBorder =
+          typeof allowDisplayBorder === "boolean"
+            ? allowDisplayBorder
+            : probe.allowDisplayBorder !== false;
         const { filterChain, encoderArgs } = buildFilterAndEncoderArgs({
           encoder: probe.encoder,
           captureMode: resolvedCaptureMode,
@@ -1032,6 +1062,7 @@ class PlayTraceRecorder {
           height,
           fps,
           bitrateKbps,
+          allowDisplayBorder: resolvedBorder,
         });
         captureSetupArgs = [
           "-filter_complex",
@@ -1071,6 +1102,7 @@ class PlayTraceRecorder {
       this.alert = null;
       this.segmentBuffer = "";
       this.stderrBuffer = "";
+      this.stderrRecentLines = [];
       this.slowSpeedSince = null;
       this.currentSpeed = null;
       this.liveFps = 0;
@@ -1091,6 +1123,11 @@ class PlayTraceRecorder {
         hwnd,
         monitorIdx,
         captureMode: resolvedCaptureMode,
+        allowDisplayBorder:
+          typeof allowDisplayBorder === "boolean"
+            ? allowDisplayBorder
+            : probe.allowDisplayBorder !== false,
+        fallbackAttempt,
         isManualTest,
         startedAt: now.toISOString(),
         encoderUsed: probe.encoder,
@@ -1171,6 +1208,10 @@ class PlayTraceRecorder {
               }
             }
           } else if (!trimmed.includes("=")) {
+            this.stderrRecentLines.push(trimmed.slice(0, 260));
+            if (this.stderrRecentLines.length > 12) {
+              this.stderrRecentLines.shift();
+            }
             const lower = trimmed.toLowerCase();
             const isBenignFallback =
               lower.includes("falling back to default") ||
@@ -1178,7 +1219,12 @@ class PlayTraceRecorder {
               lower.includes("not enough frames to estimate rate");
             if (
               !isBenignFallback &&
-              (lower.includes("error") || lower.includes("failed"))
+              (lower.includes("error") ||
+                lower.includes("failed") ||
+                lower.includes("cannot") ||
+                lower.includes("unable") ||
+                lower.includes("denied") ||
+                lower.includes("invalid"))
             ) {
               this.lastError = trimmed.slice(0, 220);
             }
@@ -1338,12 +1384,16 @@ class PlayTraceRecorder {
     }
 
     if (code !== 0) {
+      const stderrTail = [...this.stderrRecentLines];
       this.lastError =
         this.lastError || `FFmpeg exited unexpectedly (code ${code}).`;
       this.logger?.error("FFMPEG", this.lastError, {
         code: "FFMPEG_EXIT_NONZERO",
         exitCode: code,
         gameName: session.gameName,
+        captureMode: session.captureMode,
+        hwnd: session.hwnd,
+        stderrTail,
       });
       this.scheduleRestartIfAllowed(session);
     } else {
@@ -1386,7 +1436,31 @@ class PlayTraceRecorder {
       return;
     }
 
-    // Re-probe on next start after failure
+    // Re-probe on next start after failure; on Windows fallback cleanly if window/HWND capture failed
+    const nextAttempt = (session.fallbackAttempt || 0) + 1;
+    let nextHwnd = session.hwnd;
+    let nextCaptureMode = session.captureMode;
+    let nextBorder = session.allowDisplayBorder !== false;
+
+    if (process.platform === "win32") {
+      const freshHwnd = this.getFreshHwnd ? this.getFreshHwnd() : null;
+      if (nextAttempt === 1 && freshHwnd && freshHwnd !== session.hwnd) {
+        nextHwnd = freshHwnd;
+      } else if (session.captureMode === "gfxcapture" && session.hwnd) {
+        // Emulator/elevated/OpenGL child window blocked gfxcapture=hwnd -> switch to monitor capture
+        nextHwnd = null;
+        nextBorder = false;
+      } else if (session.captureMode === "gfxcapture" && !session.hwnd) {
+        // Final Windows capture fallback -> ddagrab desktop duplication
+        nextCaptureMode = "ddagrab";
+      }
+      this.logger?.warn(
+        "RECORDER",
+        `Retrying Windows capture (${nextCaptureMode}${nextHwnd ? ` hwnd=${nextHwnd}` : " monitor"}) for ${session.gameName}`,
+        { attempt: nextAttempt, nextCaptureMode, nextHwnd },
+      );
+    }
+
     this.activeSession = null;
     this.state = "idle";
     this.emitStatus();
@@ -1395,9 +1469,11 @@ class PlayTraceRecorder {
       this.probeEncoders({ force: true }).then(() => {
         this.startRecording({
           app: session.app,
-          hwnd: session.hwnd,
+          hwnd: nextHwnd,
           monitorIdx: session.monitorIdx,
-          captureMode: session.captureMode,
+          captureMode: nextCaptureMode,
+          allowDisplayBorder: nextBorder,
+          fallbackAttempt: nextAttempt,
         });
       });
     }, 1500);

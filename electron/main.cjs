@@ -593,6 +593,7 @@ function initCaptureSubsystem() {
   recorder = new PlayTraceRecorder({
     userDataDir: app.getPath("userData"),
     getBufferRoot,
+    getFreshHwnd: () => lastActiveWindow?.hwnd || null,
     logger,
     onStatusChange: () => broadcastStatus(),
   });
