@@ -57,10 +57,26 @@ let overlayExpanded = false;
 let overlayCenterYRatio = 0.5;
 let overlayDragStartY = 0;
 
+function showOrCreateMainWindow() {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (mainWindow.isMinimized()) mainWindow.restore();
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+  } else {
+    createWindow();
+  }
+}
+
 if (!isDev) {
   const gotTheLock = app.requestSingleInstanceLock();
   if (!gotTheLock) {
-    app.quit();
+    app.exit(0);
+  } else {
+    app.on("second-instance", () => {
+      app.whenReady().then(() => {
+        showOrCreateMainWindow();
+      });
+    });
   }
 }
 
@@ -496,10 +512,7 @@ function updateTrayMenu(status) {
     {
       label: "Show PlayTrace",
       click: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.show();
-          mainWindow.focus();
-        }
+        showOrCreateMainWindow();
       },
     },
     {
@@ -547,12 +560,8 @@ function createTray() {
       ? img
       : img.resize({ width: 16, height: 16, quality: "best" });
     tray = new Tray(trayIcon);
-    tray.on("click", () => {
-      if (mainWindow && !mainWindow.isDestroyed()) {
-        mainWindow.show();
-        mainWindow.focus();
-      }
-    });
+    tray.on("click", showOrCreateMainWindow);
+    tray.on("double-click", showOrCreateMainWindow);
     updateTrayMenu(buildCombinedStatus());
   } catch (err) {
     console.warn("[PlayTrace] Tray initialization failed:", err.message);
@@ -1026,13 +1035,7 @@ app.whenReady().then(() => {
   });
 
   app.on("activate", () => {
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      if (mainWindow.isMinimized()) mainWindow.restore();
-      mainWindow.show();
-      mainWindow.focus();
-    } else if (BrowserWindow.getAllWindows().length === 0) {
-      createWindow();
-    }
+    showOrCreateMainWindow();
   });
 });
 
@@ -1047,6 +1050,10 @@ app.on("before-quit", async (event) => {
     event.preventDefault();
     isQuitting = true;
     await recorder.stopRecording();
+    if (overlayWindow && !overlayWindow.isDestroyed()) {
+      overlayWindow.destroy();
+      overlayWindow = null;
+    }
     recorder.destroy();
     app.quit();
     return;
